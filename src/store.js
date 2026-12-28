@@ -118,6 +118,8 @@ export function createStore(db, encryptionKey, now = Date.now) {
       FROM conversations c WHERE c.account_id = ? ${flaggedOnly ? 'AND c.flag IS NOT NULL' : ''}
       ORDER BY c.updated_at DESC LIMIT 200`, accountId),
     getConversation: (accountId, id) => get('SELECT * FROM conversations WHERE account_id = ? AND id = ?', accountId, id),
+    // Removes the chat and its messages for good, for a customer who asks for their data to be deleted.
+    deleteConversation: (accountId, id) => run('DELETE FROM conversations WHERE account_id = ? AND id = ?', accountId, id).changes > 0,
     conversationById: (id) => get('SELECT * FROM conversations WHERE id = ?', id),
     messages: (conversationId, limit = 100) => all(`
       SELECT * FROM (SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, id DESC LIMIT ?)

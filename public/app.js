@@ -369,8 +369,16 @@ function drawChat(box, c) {
     h('div', { className: 'row between' },
       h('div', {}, h('h2', {}, c.customer_name || 'Customer'),
         h('p', { className: 'muted small' }, c.mode === 'ai' ? 'The assistant is handling this chat' : c.paused_until ? 'Your team replied, so the assistant is waiting 30 minutes' : 'Your team is handling this chat')),
-      c.mode === 'ai' ? h('button', { onclick: change('/mode', { mode: 'human' }) }, 'Take over')
-        : h('button', { onclick: change('/mode', { mode: 'ai' }) }, 'Hand back to assistant')),
+      h('div', { className: 'row' },
+        h('button', { className: 'link danger', onclick: () => dialog(`Delete this chat with ${c.customer_name || 'this customer'}?`,
+          h('p', {}, 'Every message in this chat is removed from the portal for good. The chat in Facebook or Instagram stays as it is.'), 'Delete chat', async () => {
+            await api('DELETE', here(`/conversations/${c.id}`));
+            state.chatId = null;
+            render();
+            notify('Chat deleted.');
+          }, true) }, 'Delete chat'),
+        c.mode === 'ai' ? h('button', { onclick: change('/mode', { mode: 'human' }) }, 'Take over')
+          : h('button', { onclick: change('/mode', { mode: 'ai' }) }, 'Hand back to assistant'))),
     ...(c.flag ? [h('div', { className: 'warning row between' }, h('span', {}, c.flag), h('button', { onclick: change('/resolve') }, 'Mark as done'))] : []),
     chat,
     h('form', { className: 'send', onsubmit: action(async () => {

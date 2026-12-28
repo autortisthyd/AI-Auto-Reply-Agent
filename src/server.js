@@ -99,7 +99,7 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
   });
 
   // Portal
-  app.use(express.static(PUBLIC));
+  app.use(express.static(PUBLIC, { extensions: ['html'] }));
   const api = express.Router();
   app.use('/api', api);
   api.use((req, res, next) => {
@@ -375,6 +375,10 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     const conversation = await findConversation(req);
     if (!['ai', 'human'].includes(req.body?.mode)) fail(400, 'Unknown mode.');
     await store.setMode(req.account.id, conversation.id, req.body.mode);
+    res.json({ ok: true });
+  });
+  account.delete('/conversations/:id', async (req, res) => {
+    await store.deleteConversation(req.account.id, (await findConversation(req)).id);
     res.json({ ok: true });
   });
   account.post('/conversations/:id/resolve', async (req, res) => {

@@ -109,6 +109,10 @@ test('Facebook and Instagram messages each get one reply from the right account'
   assert.equal((await api('POST', `/accounts/${a.id}/conversations/${inbox[0].id}/reply`, { text: 'Owner here' })).status, 200);
   assert.deepEqual(sent.at(-1), ['FB1', 'C1', 'Owner here']);
   assert.equal(store.getConversation(a.id, inbox[0].id).mode, 'human');
+
+  assert.equal((await api('DELETE', `/accounts/${b.id}/conversations/${inbox[0].id}`)).status, 404);
+  assert.equal((await api('DELETE', `/accounts/${a.id}/conversations/${inbox[0].id}`)).status, 200);
+  assert.deepEqual([store.messages(inbox[0].id), store.conversationById(inbox[0].id)], [[], undefined]);
 });
 
 test('webhook verification, connecting a page and test chat', async () => {
@@ -227,4 +231,12 @@ test('repeated wrong passwords are blocked', async () => {
   let status;
   for (let i = 0; i < 11; i++) ({ status } = await api('POST', '/login', { password: 'wrong' }));
   assert.equal(status, 429);
+});
+
+test('the privacy, terms and data deletion pages open without a login', async () => {
+  for (const page of ['privacy', 'terms', 'data-deletion']) {
+    const response = await fetch(`${base}/${page}`);
+    const text = await response.text();
+    assert.deepEqual([response.status, /Auto-R-tist/.test(text), /<script/.test(text)], [200, true, false], page);
+  }
 });

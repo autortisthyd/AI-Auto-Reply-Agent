@@ -63,6 +63,8 @@ Paste each token in that business's **Settings** in the portal. Then switch on *
 
 ## 5. Go live
 
+The portal has public pages for Meta's app details: `/privacy`, `/terms` and `/data-deletion`. The app icon is `docs/meta/app-icon-1024.png`. When a customer asks for their data to be deleted, open their chat in **Inbox** and choose **Delete chat** within 7 days, then tell them it is done.
+
 1. While the app is unpublished, Facebook only delivers messages from people with a role on the app. Add a second account as a tester and send it real questions. Meta's documentation says Instagram needs a published app before messages arrive.
 2. Request Advanced Access through App Review for `pages_messaging`, `pages_manage_metadata`, `instagram_basic` and `instagram_manage_messages`. Meta asks for a screen recording, a privacy policy address and possibly business verification.
 3. Publish the app once approved.
