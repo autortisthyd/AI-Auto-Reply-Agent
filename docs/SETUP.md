@@ -26,7 +26,7 @@ Choose one of the two.
 
 `PORTAL_PASSWORD` is the owner's password: it shows every business. Each business can also have its own password, set in its **Settings** or when it is added. That password opens only that business, with its documents and AI key already there.
 
-How it works there: Netlify runs the portal only when a request arrives. The database is one file in Netlify Blobs, and document texts are separate files. A small job runs every ten minutes to finish replies that were cut off, renew Instagram tokens and keep one database copy for each of the last seven days.
+How it works there: Netlify runs the portal only when a request arrives. The database is one file in Netlify Blobs, and document texts are separate files. A small job runs every ten minutes to finish replies that were cut off and keep one database copy for each of the last seven days.
 
 Each update uses Netlify credits. If a free account runs out of credits, Netlify pauses the project and customers get no replies.
 
@@ -49,24 +49,22 @@ After changing settings with `npm run setup`, run `sudo systemctl restart reply-
 
 One Meta app serves every business in the portal. Meta moves its menus around, so names may differ slightly.
 
-1. At [developers.facebook.com](https://developers.facebook.com/apps), create a **Business** app and add **Messenger** and **Instagram** (API setup with Instagram login).
-2. Copy the app secret from **App settings > Basic**, and the Instagram app secret from the Instagram setup page. In the portal, open **Settings > Add app secrets** and paste both.
+1. At [developers.facebook.com](https://developers.facebook.com/apps), create a **Business** app and add **Messenger** and **Instagram** (API setup with Unified login).
+2. Copy the app secret from **App settings > Basic**. In the portal, open **Settings > Add app secrets** and paste it as the Facebook app secret.
 3. In the portal, open **Settings > Webhook details**. Enter that callback URL and verify token in the webhook section of both Messenger and Instagram.
 4. Subscribe Messenger to `messages` and `message_echoes`, and Instagram to `messages`.
 
 ## 4. Connect a business
 
 - **Facebook:** in the Messenger settings, add the Page and generate its access token. It needs `pages_messaging` and `pages_manage_metadata`.
-- **Instagram:** use a Business or Creator account. Add it on the Instagram setup page and generate its token. In the Instagram app, allow access to messages under the connected tools setting.
+- **Instagram:** use a Business or Creator account. On the **API setup with Unified login** page, add the account as an Instagram Tester, accept the invite in Instagram, then generate its token. In the Instagram app, allow access to messages under the connected tools setting.
 
 Paste each token in that business's **Settings** in the portal. Then switch on **Automatic replies**.
-
-Instagram tokens last 60 days. The portal renews them while the server is running.
 
 ## 5. Go live
 
 1. While the app is unpublished, Facebook only delivers messages from people with a role on the app. Add a second account as a tester and send it real questions. Meta's documentation says Instagram needs a published app before messages arrive.
-2. Request Advanced Access through App Review for `pages_messaging`, `pages_manage_metadata`, `instagram_business_basic` and `instagram_business_manage_messages`. Meta asks for a screen recording, a privacy policy address and possibly business verification.
+2. Request Advanced Access through App Review for `pages_messaging`, `pages_manage_metadata`, `instagram_basic` and `instagram_manage_messages`. Meta asks for a screen recording, a privacy policy address and possibly business verification.
 3. Publish the app once approved.
 
 ## How it behaves

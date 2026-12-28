@@ -86,3 +86,19 @@ test('builds button messages, without a call button on Instagram', async () => {
   await meta.sendText({ platform: 'instagram', external_id: '1', token: 't' }, 'c', 'Hi', [buttons[1]]);
   assert.deepEqual(bodies[2].message, { text: 'Hi' });
 });
+
+test('connects an Instagram account through unified login', async () => {
+  const calls = [];
+  let accounts = [{ id: '55', username: 'shop' }];
+  const meta = createMeta({ fetch: async (url, o) => {
+    calls.push([o.method, url.origin + url.pathname, url.searchParams.get('subscribed_fields')]);
+    return respond(200, url.pathname.endsWith('/assigned_instagram_accounts') ? { data: accounts } : { success: true })();
+  } });
+  const result = await meta.connect('instagram', 't');
+  assert.deepEqual([result.externalId, result.name], ['55', 'shop']);
+  assert.deepEqual(calls[1], ['POST', 'https://graph.facebook.com/v27.0/55/subscribed_apps', 'messages']);
+  accounts = [];
+  await assert.rejects(meta.connect('instagram', 't'), /does not open an Instagram account/);
+  accounts = [{ id: '1' }, { id: '2' }];
+  await assert.rejects(meta.connect('instagram', 't'), /more than one Instagram account/);
+});

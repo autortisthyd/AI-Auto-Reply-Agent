@@ -484,7 +484,7 @@ function addMetaSecrets() {
   const [metaAppSecret, instagramAppSecret] = [box(), box()];
   dialog('Add your Meta app secrets', h('div', { className: 'stack' },
     field('Facebook app secret', metaAppSecret, 'In your Meta app: App settings, then Basic.'),
-    field('Instagram app secret', instagramAppSecret, 'In your Meta app: the Instagram setup page. Leave a box empty to keep what is saved.')), 'Save', async () => {
+    field('Instagram app secret', instagramAppSecret, 'Only needed if your Meta app shows a separate one. Leave a box empty to keep what is saved.')), 'Save', async () => {
     await api('PUT', '/meta-secrets', { metaAppSecret: metaAppSecret.value, instagramAppSecret: instagramAppSecret.value });
     await start();
     notify('Saved.');

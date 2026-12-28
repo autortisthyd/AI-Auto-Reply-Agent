@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 
-const HOSTS = { facebook: 'https://graph.facebook.com', instagram: 'https://graph.instagram.com' };
+const HOST = 'https://graph.facebook.com';
 const FIELDS = { facebook: 'messages,message_echoes', instagram: 'messages' };
 
 export class MetaError extends Error {
@@ -66,8 +66,8 @@ export function splitMessage(platform, text, limit = 2000) {
 }
 
 export function createMeta({ version = 'v27.0', fetch = globalThis.fetch } = {}) {
-  async function call(platform, path, token, { method = 'GET', query = {}, body, versioned = true } = {}) {
-    const url = new URL(`${HOSTS[platform]}${versioned ? `/${version}` : ''}${path}`);
+  async function call(path, token, { method = 'GET', query = {}, body } = {}) {
+    const url = new URL(`${HOST}/${version}${path}`);
     for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
     let response;
     try {
@@ -93,29 +93,42 @@ export function createMeta({ version = 'v27.0', fetch = globalThis.fetch } = {})
   // Reading a page's name needs a permission that answering messages does not. Without it, the app itself can
   // still ask Meta which page a token belongs to.
   async function pageOfToken(token, appSecret) {
-    const app = await call('facebook', '/app', token, { query: { fields: 'id' } });
-    const { data } = await call('facebook', '/debug_token', `${app.id}|${appSecret}`, { query: { input_token: token } });
+    const app = await call('/app', token, { query: { fields: 'id' } });
+    const { data } = await call('/debug_token', `${app.id}|${appSecret}`, { query: { input_token: token } });
     if (data?.type !== 'PAGE' || !data.profile_id) {
       throw new MetaError('This code does not belong to a Facebook page. Use the Generate button next to your page.', { status: 400 });
     }
     return { id: data.profile_id, name: `Facebook page ${data.profile_id}` };
   }
 
+  async function facebookPage(token, appSecret) {
+    try {
+      const page = await call('/me', token, { query: { fields: 'id,name' } });
+      if (page.id) return { id: page.id, name: page.name ?? page.id };
+    } catch (error) {
+      if (!appSecret || ![10, 100, 200].includes(error.code)) throw error;
+      return pageOfToken(token, appSecret);
+    }
+    throw new MetaError('Meta did not return a page for this code.', { status: 400 });
+  }
+
+  // With Meta's unified login, /me is not the Instagram account, so the token's accounts are listed instead.
+  async function instagramAccount(token) {
+    const { data = [] } = await call('/me/assigned_instagram_accounts', token, { query: { fields: 'id,username' } });
+    if (data.length !== 1) {
+      throw new MetaError(data.length
+        ? 'This code opens more than one Instagram account. Generate a code for one account only.'
+        : 'This code does not open an Instagram account. Use the Generate token button next to your account.', { status: 400 });
+    }
+    return { id: data[0].id, name: data[0].username ?? data[0].id };
+  }
+
   return {
     // Checks a token, finds the page it belongs to and subscribes this app to its messages.
     async connect(platform, token, { appSecret } = {}) {
-      const me = await call(platform, '/me', token, {
-        query: { fields: platform === 'facebook' ? 'id,name' : 'user_id,username' },
-      }).catch((error) => {
-        if (platform !== 'facebook' || !appSecret || ![10, 100, 200].includes(error.code)) throw error;
-        return pageOfToken(token, appSecret);
-      });
-      const externalId = String((platform === 'facebook' ? me.id : me.user_id) ?? '');
-      if (!externalId) throw new MetaError('Meta did not return an account for this token.', { status: 400 });
-      await call(platform, `/${externalId}/subscribed_apps`, token, {
-        method: 'POST', query: { subscribed_fields: FIELDS[platform] },
-      });
-      return { platform, externalId, name: me.name ?? me.username ?? externalId, token };
+      const { id, name } = platform === 'facebook' ? await facebookPage(token, appSecret) : await instagramAccount(token);
+      await call(`/${id}/subscribed_apps`, token, { method: 'POST', query: { subscribed_fields: FIELDS[platform] } });
+      return { platform, externalId: String(id), name, token };
     },
 
     async sendText(connection, customerId, text, buttons = []) {
@@ -125,7 +138,7 @@ export function createMeta({ version = 'v27.0', fetch = globalThis.fetch } = {})
       const message = meta.length
         ? { attachment: { type: 'template', payload: { template_type: 'button', text, buttons: meta } } }
         : { text };
-      const data = await call(connection.platform, `/${connection.external_id}/messages`, connection.token, {
+      const data = await call(`/${connection.external_id}/messages`, connection.token, {
         method: 'POST',
         body: {
           recipient: { id: customerId },
@@ -138,7 +151,7 @@ export function createMeta({ version = 'v27.0', fetch = globalThis.fetch } = {})
 
     async showTyping(connection, customerId) {
       if (connection.platform !== 'facebook') return;
-      await call('facebook', `/${connection.external_id}/messages`, connection.token, {
+      await call(`/${connection.external_id}/messages`, connection.token, {
         method: 'POST', body: { recipient: { id: customerId }, sender_action: 'typing_on' },
       }).catch(() => {});
     },
@@ -146,18 +159,11 @@ export function createMeta({ version = 'v27.0', fetch = globalThis.fetch } = {})
     async customerName(connection, customerId) {
       const fields = connection.platform === 'facebook' ? 'first_name,last_name' : 'name,username';
       try {
-        const p = await call(connection.platform, `/${customerId}`, connection.token, { query: { fields } });
+        const p = await call(`/${customerId}`, connection.token, { query: { fields } });
         return [p.first_name, p.last_name].filter(Boolean).join(' ') || p.name || p.username || null;
       } catch {
         return null;
       }
-    },
-
-    async refreshInstagramToken(token) {
-      const data = await call('instagram', '/refresh_access_token', token, {
-        versioned: false, query: { grant_type: 'ig_refresh_token', access_token: token },
-      });
-      return data.access_token;
     },
   };
 }

@@ -91,7 +91,6 @@ export function createStore(db, encryptionKey, now = Date.now) {
     // Facebook and Instagram connections
     listConnections: (accountId) => all(
       'SELECT platform, external_id, name, token_updated_at, error FROM connections WHERE account_id = ?', accountId),
-    allConnections: () => all('SELECT * FROM connections').map(withToken),
     getConnection: (accountId, platform) => withToken(
       get('SELECT * FROM connections WHERE account_id = ? AND platform = ?', accountId, platform)),
     findConnection: (platform, externalId) => withToken(
@@ -107,8 +106,6 @@ export function createStore(db, encryptionKey, now = Date.now) {
              VALUES (?, ?, ?, ?, ?, ?)`, accountId, platform, externalId, name, encrypt(token, encryptionKey), now());
       });
     },
-    updateToken: (id, token) => run(
-      'UPDATE connections SET token = ?, token_updated_at = ?, error = NULL WHERE id = ?', encrypt(token, encryptionKey), now(), id),
     setConnectionError: (id, error) => run('UPDATE connections SET error = ? WHERE id = ?', error, id),
     deleteConnection: (accountId, platform) =>
       run('DELETE FROM connections WHERE account_id = ? AND platform = ?', accountId, platform).changes > 0,

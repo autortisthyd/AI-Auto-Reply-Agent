@@ -69,6 +69,5 @@ export async function upkeep() {
   const { store, worker } = await start();
   await store.flagInterruptedSends(Date.now() - 2 * 60_000);
   await worker.drain(1_000);
-  await worker.refreshTokens();
   await store.dailyCare();
 }

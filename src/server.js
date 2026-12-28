@@ -83,7 +83,10 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     if (events.length) await store.run((s) => {
       for (const event of events) {
         const connection = s.findConnection(event.platform, event.pageId);
-        if (!connection) continue;
+        if (!connection) {
+          console.warn(`A ${event.platform} message arrived for ${event.pageId}, which is not connected.`);
+          continue;
+        }
         const conversation = s.openConversation(connection.account_id, event.platform, event.customerId);
         if (event.echo) s.addEcho(conversation, event);
         else {

@@ -152,23 +152,11 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
       await deliver(connection, conversation, await store.addHumanReply(conversation, text), text);
     },
 
-    async refreshTokens() {
-      for (const c of await store.allConnections()) {
-        if (c.platform !== 'instagram' || now() - c.token_updated_at < 7 * DAY) continue;
-        try {
-          await store.updateToken(c.id, await meta.refreshInstagramToken(c.token));
-        } catch (error) {
-          await store.setConnectionError(c.id, error.message);
-        }
-      }
-    },
-
     start() {
       store.flagInterruptedSends();
       const run = (job) => job().catch((error) => log.error(error));
-      run(this.refreshTokens);
-      const timers = [setInterval(() => run(this.tick), 500), setInterval(() => run(this.refreshTokens), DAY)];
-      return () => timers.forEach(clearInterval);
+      const timer = setInterval(() => run(this.tick), 500);
+      return () => clearInterval(timer);
     },
   };
 }
