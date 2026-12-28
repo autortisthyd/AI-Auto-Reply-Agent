@@ -130,14 +130,15 @@ const SERVICES = {
   claude: { label: 'Claude', model: 'claude-opus-5-6', create: createClaude },
 };
 
-// Uses the key saved in the portal, so changing it needs no restart. Keys in .env work too.
+// Uses the keys saved in the portal, so changing one needs no restart. A business without its own key uses
+// the shared one, or one from the server's settings.
 export function createAi({ store, env = {}, services = SERVICES }) {
   const models = { gemini: env.GEMINI_MODEL, claude: env.CLAUDE_MODEL };
   const modelFor = (service) => models[service] || services[service].model;
-  let cached = {};
+  const ready = new Map();
 
-  async function current() {
-    const saved = await store.getSecret('ai');
+  async function current(accountId) {
+    const saved = await store.run((s) => s.getSecret(`ai:${accountId}`) ?? s.getSecret('ai'));
     if (saved) return JSON.parse(saved);
     if (env.GEMINI_API_KEY) return { service: 'gemini', key: env.GEMINI_API_KEY };
     if (env.ANTHROPIC_API_KEY) return { service: 'claude', key: env.ANTHROPIC_API_KEY };
@@ -145,24 +146,23 @@ export function createAi({ store, env = {}, services = SERVICES }) {
   }
 
   return {
-    async status() {
-      const now = await current();
+    async status(accountId) {
+      const now = await current(accountId);
       return now && { service: now.service, label: services[now.service].label, model: modelFor(now.service) };
     },
-    async ask(...args) {
-      const now = await current();
+    async ask(accountId, ...args) {
+      const now = await current(accountId);
       if (!now) throw new AiError('No AI key has been added.', 'key');
-      if (cached.key !== now.key || cached.service !== now.service) {
-        cached = { ...now, ask: services[now.service].create({ key: now.key, model: modelFor(now.service) }) };
-      }
-      return cached.ask(...args);
+      const id = `${now.service} ${now.key}`;
+      if (!ready.has(id)) ready.set(id, services[now.service].create({ key: now.key, model: modelFor(now.service) }));
+      return ready.get(id)(...args);
     },
-    // Tries the key with a real request before saving it.
-    async connect(service, key) {
+    // Tries the key with a real request before saving it. Without an account it is saved for every business.
+    async connect(service, key, accountId) {
       if (!Object.hasOwn(services, service)) throw Object.assign(new Error('Choose Gemini or Claude.'), { status: 400 });
       const ask = services[service].create({ key, model: modelFor(service) });
       await ask(z.object({ ok: z.boolean() }), [{ text: 'Set ok to true.' }], [{ role: 'user', content: 'Hello' }]);
-      await store.setSecret('ai', JSON.stringify({ service, key }));
+      await store.setSecret(accountId ? `ai:${accountId}` : 'ai', JSON.stringify({ service, key }));
     },
   };
 }

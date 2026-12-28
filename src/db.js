@@ -90,6 +90,8 @@ export function openDb(file, journal = 'WAL') {
     ['accounts', 'map_url', "TEXT NOT NULL DEFAULT ''"],
     ['accounts', 'website', "TEXT NOT NULL DEFAULT ''"],
     ['messages', 'buttons', "TEXT NOT NULL DEFAULT '[]'"],
+    ['accounts', 'password_hash', 'TEXT'], // Opens this business only.
+    ['sessions', 'account_id', 'INTEGER'], // Empty for the owner, who sees every business.
   ]) {
     const exists = db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column);
     if (!exists) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);

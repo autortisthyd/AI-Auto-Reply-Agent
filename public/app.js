@@ -1,7 +1,8 @@
 const root = document.querySelector('#app');
 const TABS = { documents: 'Documents', test: 'Test chat', inbox: 'Inbox', settings: 'Settings' };
 const PLATFORM = { facebook: 'Facebook', instagram: 'Instagram' };
-const state = { accounts: [], accountId: null, tab: 'documents', chatId: null, flagged: false, tests: {} };
+const EMPTY = { owner: false, accounts: [], accountId: null, tab: 'documents', chatId: null, flagged: false, tests: {}, saved: {}, chats: {} };
+const state = structuredClone(EMPTY);
 let stopPolling = () => {};
 
 // Builds an element. Text is always added as text, so customer messages can never run as code.
@@ -68,6 +69,9 @@ function dialog(title, content, confirmLabel, onConfirm, danger = false) {
 
 function showLogin() {
   stopPolling();
+  // Nothing from this login may be left for the next one, not even an answer still on its way.
+  loads++;
+  Object.assign(state, structuredClone(EMPTY));
   document.querySelectorAll('dialog').forEach((d) => d.close());
   const password = h('input', { type: 'password', autocomplete: 'current-password', required: true });
   root.replaceChildren(h('div', { className: 'login' },
@@ -76,22 +80,53 @@ function showLogin() {
   password.focus();
 }
 
+// Fetches everything for one business at once. It is kept, so tabs open straight away.
+let loads = 0;
+async function load(id = state.accountId) {
+  const mine = ++loads;
+  const data = await api('GET', `/overview${id ? `?account=${id}` : ''}`);
+  if (mine !== loads) return false;
+  const { owner, accounts, webhook } = data;
+  Object.assign(state, { owner, accounts, webhook });
+  if (data.account) state.saved[data.account.id] = data;
+  if (id === state.accountId || !accounts.some((a) => a.id === state.accountId)) state.accountId = data.account?.id ?? null;
+  return true;
+}
 async function start() {
-  state.accounts = await api('GET', '/accounts');
-  if (!state.accounts.some((a) => a.id === state.accountId)) state.accountId = state.accounts[0]?.id ?? null;
-  await render();
+  await load();
+  render();
 }
 
 function addAccount() {
   const name = h('input', { required: true, maxLength: 100 });
-  dialog('Add a business', field('Business name', name, 'It gets its own documents, pages and inbox.'), 'Add business', async () => {
-    const account = await api('POST', '/accounts', { name: name.value });
+  const password = h('input', { type: 'password', required: true, minLength: 12, maxLength: 200, autocomplete: 'new-password' });
+  dialog('Add a business', h('div', { className: 'stack' }, field('Business name', name),
+    field('Password for this business', password, 'At least 12 characters. Logging in with it opens only this business.')), 'Add business', async () => {
+    const account = await api('POST', '/accounts', { name: name.value, password: password.value });
     Object.assign(state, { accountId: account.id, tab: 'documents', chatId: null });
     await start();
   });
 }
 
-const open = (change) => () => { Object.assign(state, change); render().catch((e) => notify(e.message, true)); };
+function setPassword(account) {
+  const password = h('input', { type: 'password', required: true, minLength: 12, maxLength: 200, autocomplete: 'new-password' });
+  dialog(`Password for ${account.name}`, field('New password', password, 'At least 12 characters. Anyone logged in with the old one is logged out.'), 'Save', async () => {
+    await api('PUT', here('/password'), { password: password.value });
+    await start();
+    notify('Password saved.');
+  });
+}
+
+// Shows what is already known at once, then checks for news.
+const open = (change) => () => {
+  Object.assign(state, change);
+  render();
+  load().then((fresh) => {
+    if (!fresh || document.querySelector('dialog')) return;
+    if (!shownFor(state.accountId) || state.tab === 'documents') render();
+  }).catch((e) => notify(e.message, true));
+};
+const shownFor = (id) => root.querySelector('main')?.dataset.account === String(id);
 
 function sidebar() {
   return h('aside', { className: 'side' },
@@ -100,15 +135,13 @@ function sidebar() {
       h('button', { className: 'account', 'aria-current': a.id === state.accountId ? 'page' : null, onclick: open({ accountId: a.id, chatId: null }) },
         h('span', {}, a.name),
         h('span', {}, a.flagged ? `${a.flagged} need${a.flagged === 1 ? 's' : ''} you` : a.enabled ? 'Replying' : 'Off')))),
-    h('div', { className: 'foot' },
+    state.owner && h('div', { className: 'foot' },
       h('button', { className: 'add', onclick: addAccount }, 'Add a business')),
     h('button', { className: 'out', onclick: action(async () => { await api('POST', '/logout'); showLogin(); }) }, 'Log out'));
 }
 
-let renderCount = 0;
-async function render() {
+function render() {
   stopPolling();
-  const current = ++renderCount;
   if (!state.accountId) {
     root.replaceChildren(h('div', { className: 'shell' }, sidebar(), h('main', {}, h('div', { className: 'panel' },
       h('h1', {}, 'Add your first business'),
@@ -116,9 +149,13 @@ async function render() {
       h('div', {}, h('button', { className: 'primary', onclick: addAccount }, 'Add a business'))))));
     return;
   }
-  const account = await api('GET', here());
-  const view = await { documents: documentsView, test: testView, inbox: inboxView, settings: settingsView }[state.tab](account);
-  if (current !== renderCount) return;
+  const data = state.saved[state.accountId];
+  if (!data) {
+    root.replaceChildren(h('div', { className: 'shell' }, sidebar(), h('main', {}, h('p', { className: 'empty' }, 'Loading…'))));
+    return;
+  }
+  const { account } = data;
+  const view = { documents: documentsView, test: testView, inbox: inboxView, settings: settingsView }[state.tab](account, data);
   const toggle = h('input', { type: 'checkbox', role: 'switch', checked: Boolean(account.enabled), onchange: async () => {
     try {
       await api('PUT', here(), { ...account, enabled: toggle.checked });
@@ -126,7 +163,7 @@ async function render() {
       await start();
     } catch (error) { toggle.checked = !toggle.checked; notify(error.message, true); }
   } });
-  root.replaceChildren(h('div', { className: 'shell' }, sidebar(), h('main', {},
+  root.replaceChildren(h('div', { className: 'shell' }, sidebar(), h('main', { 'data-account': account.id },
     h('div', { className: 'head' }, h('h1', {}, account.name),
       h('label', { className: 'switch' }, toggle, account.enabled ? 'Automatic replies on' : 'Automatic replies off')),
     h('div', { className: 'tabs', role: 'tablist' }, Object.entries(TABS).map(([key, label]) =>
@@ -148,8 +185,7 @@ async function sendFile(file) {
   }
 }
 
-async function documentsView() {
-  const documents = await api('GET', here('/documents'));
+function documentsView(account, { documents }) {
   const picker = h('input', { type: 'file', multiple: true, hidden: true, accept: '.pdf,.docx,.xlsx,.csv,.txt,.md', onchange: () => upload(picker.files) });
   const button = h('button', { className: 'primary', onclick: () => picker.click() }, 'Choose files');
   async function upload(files) {
@@ -232,7 +268,7 @@ function bubble(m) {
       m.sources.map((s) => h('p', {}, h('strong', {}, s.name), `: ${s.quote}`))));
 }
 
-async function testView(account) {
+function testView(account) {
   const history = state.tests[account.id] ??= [];
   const chat = h('div', { className: 'chat' });
   const input = h('input', { 'aria-label': 'Message', placeholder: 'Ask as a customer would, in any language', maxLength: 2000, autocomplete: 'off' });
@@ -263,16 +299,21 @@ async function testView(account) {
 }
 
 // Inbox
-async function inboxView() {
+function inboxView(account, { conversations }) {
   const list = h('div', { className: 'people' });
   const chat = h('section', { className: 'panel' });
-  await drawPeople(list);
-  await drawChat(chat);
+  drawPeople(list, conversations.filter((c) => c.flag || !state.flagged));
+  drawChat(chat, state.chats[state.chatId]);
   return h('div', { className: 'inbox' }, list, chat);
 }
 
-async function drawPeople(box) {
-  const people = await api('GET', here(`/conversations${state.flagged ? '?flagged=1' : ''}`));
+const getPeople = () => api('GET', here(`/conversations${state.flagged ? '?flagged=1' : ''}`));
+async function getChat() {
+  const id = state.chatId;
+  return id ? (state.chats[id] = await api('GET', here(`/conversations/${id}`))) : undefined;
+}
+
+function drawPeople(box, people) {
   const signature = JSON.stringify([people, state.chatId, state.flagged]);
   if (box.dataset.signature === signature) return;
   box.dataset.signature = signature;
@@ -290,9 +331,9 @@ async function drawPeople(box) {
   box.querySelector('.scroll').scrollTop = scroll;
 }
 
-async function drawChat(box) {
+function drawChat(box, c) {
   if (!state.chatId) { box.replaceChildren(h('p', { className: 'empty' }, 'Choose a chat to read it.')); return; }
-  const c = await api('GET', here(`/conversations/${state.chatId}`));
+  if (!c) { box.replaceChildren(h('p', { className: 'empty' }, 'Loading…')); return; }
   const signature = JSON.stringify(c);
   if (box.dataset.signature === signature) return;
   box.dataset.signature = signature;
@@ -300,7 +341,7 @@ async function drawChat(box) {
   const oldChat = box.querySelector('.chat');
   const atEnd = !oldChat || oldChat.scrollHeight - oldChat.scrollTop - oldChat.clientHeight < 60;
   const input = h('input', { 'aria-label': 'Reply', placeholder: 'Write a reply', maxLength: 4000, autocomplete: 'off', value: old?.value ?? '' });
-  const change = (path, body) => action(async () => { await api('POST', here(`/conversations/${c.id}${path}`), body); await start(); });
+  const change = (path, body) => action(async () => { await api('POST', here(`/conversations/${c.id}${path}`), body); await Promise.all([getChat(), load()]); render(); });
   const chat = h('div', { className: 'chat' }, c.messages.map(bubble));
   const typing = document.activeElement === old && old;
   box.replaceChildren(
@@ -316,7 +357,7 @@ async function drawChat(box) {
       try {
         await api('POST', here(`/conversations/${c.id}/reply`), { text: input.value });
         input.value = '';
-      } finally { await drawChat(box); }
+      } finally { drawChat(box, await getChat()); }
     }) }, input, h('button', { className: 'primary' }, 'Send')),
     h('p', { className: 'muted small' }, c.mode === 'ai' ? 'Sending a reply also takes over the chat.'
       : 'After you hand back, the assistant answers from the customer\'s next message.'));
@@ -328,16 +369,23 @@ function pollInbox() {
   let stopped = false;
   const list = root.querySelector('.people');
   const chat = root.querySelector('.inbox .panel');
-  const timer = setInterval(async () => {
+  const refresh = async () => {
     if (document.hidden || stopped) return;
-    try { await drawPeople(list); await drawChat(chat); } catch { /* tried again in a few seconds */ }
-  }, 4000);
+    try {
+      const [people, c] = await Promise.all([getPeople(), getChat()]);
+      if (stopped) return;
+      drawPeople(list, people);
+      drawChat(chat, c);
+    } catch { /* tried again in a few seconds */ }
+  };
+  const timer = setInterval(refresh, 4000);
+  refresh();
   stopPolling = () => { stopped = true; clearInterval(timer); };
 }
 
 // Settings
-async function settingsView(account) {
-  const [webhook, ai] = await Promise.all([api('GET', '/webhook-details'), api('GET', '/ai')]);
+function settingsView(account, { ai }) {
+  const { webhook, owner } = state;
   const name = h('input', { required: true, maxLength: 100, value: account.name });
   const tone = h('input', { required: true, maxLength: 200, value: account.tone });
   const instructions = h('textarea', { maxLength: 4000, value: account.instructions, placeholder: 'For bulk orders, ask for their phone number and city.' });
@@ -367,9 +415,15 @@ async function settingsView(account) {
     h('section', { className: 'panel' },
       h('div', { className: 'row between' },
         h('div', {}, h('h2', {}, 'AI key'), h('p', { className: 'muted small' }, ai.label
-          ? `Connected to ${ai.label} (${ai.model}). Used by all your businesses.`
-          : 'The assistant needs this to write replies. One key works for all your businesses.')),
-        h('button', { className: ai.label ? '' : 'primary', onclick: addAiKey }, ai.label ? 'Change key' : 'Add key'))),
+          ? `Connected to ${ai.label} (${ai.model}). It is saved, so you never need to add it again.`
+          : 'The assistant needs this to write replies. You add it only once.')),
+        h('button', { className: ai.label ? '' : 'primary', onclick: () => addAiKey(account) }, ai.label ? 'Change key' : 'Add key'))),
+    owner && h('section', { className: 'panel' },
+      h('div', { className: 'row between' },
+        h('div', {}, h('h2', {}, 'Password for this business'), h('p', { className: 'muted small' }, account.has_password
+          ? `Logging in with it opens only ${account.name}.`
+          : `Not set yet. With its own password, a login opens only ${account.name}.`)),
+        h('button', { className: account.has_password ? '' : 'primary', onclick: () => setPassword(account) }, account.has_password ? 'Change password' : 'Set password'))),
     h('form', { className: 'panel', onsubmit: action(async () => {
       await api('PUT', here(), { name: name.value, tone: tone.value, instructions: instructions.value, enabled: Boolean(account.enabled),
         phone: phone.value, whatsapp: whatsapp.value, map_url: map.value, website: website.value });
@@ -383,13 +437,13 @@ async function settingsView(account) {
     h('div', {}, h('button', { className: 'primary' }, 'Save'))),
     h('section', { className: 'panel' }, h('h2', {}, 'Facebook and Instagram'),
       h('ul', { className: 'list' }, connection('facebook'), connection('instagram')),
-      h('div', { className: 'row between' }, h('p', { className: 'muted small' }, webhook.metaSecretSet || webhook.instagramSecretSet
+      owner && h('div', { className: 'row between' }, h('p', { className: 'muted small' }, webhook.metaSecretSet || webhook.instagramSecretSet
         ? `App secrets saved: ${[webhook.metaSecretSet && 'Facebook', webhook.instagramSecretSet && 'Instagram'].filter(Boolean).join(' and ')}.`
         : 'Messages cannot arrive until you add your Meta app secrets.'),
       h('button', { onclick: addMetaSecrets }, webhook.metaSecretSet || webhook.instagramSecretSet ? 'Change app secrets' : 'Add app secrets')),
-      h('details', {}, h('summary', {}, 'Webhook details for your Meta app'),
+      owner && h('details', {}, h('summary', {}, 'Webhook details for your Meta app'),
         h('div', { className: 'stack' }, copy('Callback URL', webhook.callbackUrl), copy('Verify token', webhook.verifyToken)))),
-    h('section', { className: 'panel' }, h('h2', {}, 'Delete this business'),
+    owner && h('section', { className: 'panel' }, h('h2', {}, 'Delete this business'),
       h('p', { className: 'muted' }, 'Removes its documents, connections and chats for good.'),
       h('div', {}, h('button', { className: 'danger', onclick: () => {
         const typed = h('input', { required: true, autocomplete: 'off' });
@@ -414,12 +468,14 @@ function addMetaSecrets() {
   });
 }
 
-function addAiKey() {
+function addAiKey(account) {
+  const everyone = h('select', {}, h('option', { value: '' }, `Only ${account.name}`), h('option', { value: 'yes' }, 'Every business without its own key'));
   const service = h('select', {}, h('option', { value: 'gemini' }, 'Google Gemini (has a free option)'), h('option', { value: 'claude' }, 'Claude (paid)'));
   const key = h('input', { type: 'password', required: true, autocomplete: 'off' });
   dialog('Add your AI key', h('div', { className: 'stack' }, field('AI service', service),
-    field('Key', key, 'Paste it here. It is checked, then stored encrypted.')), 'Check and save', async () => {
-    const result = await api('PUT', '/ai', { service: service.value, key: key.value });
+    field('Key', key, 'Paste it here. It is checked, then stored encrypted.'),
+    state.owner && field('Use it for', everyone)), 'Check and save', async () => {
+    const result = await api('PUT', here('/ai'), { service: service.value, key: key.value, everyone: everyone.value === 'yes' });
     await start();
     notify(`Connected to ${result.label}.`);
   });

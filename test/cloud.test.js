@@ -127,14 +127,15 @@ test('the portal works end to end the way Netlify runs it', async () => {
   assert.equal((await call('GET', '/health')).status, 503);
   Object.assign(process.env, { PORTAL_PASSWORD: 'a-long-test-password', ENCRYPTION_KEY: KEY, URL: 'https://portal.example' });
   assert.equal(settingsProblem(process.env), null);
-  assert.equal((await call('GET', '/api/accounts')).status, 401);
+  assert.equal((await call('GET', '/api/overview')).status, 401);
   assert.equal((await call('POST', '/api/login', { password: 'wrong' })).status, 401);
   const login = await call('POST', '/api/login', { password: 'a-long-test-password' });
   assert.match(login.headers.get('set-cookie'), /HttpOnly; Secure; SameSite=Strict/);
   const cookie = login.headers.get('set-cookie').split(';')[0];
   const shop = await (await call('POST', '/api/accounts', { name: 'Shop' }, { cookie })).json();
   assert.equal(shop.name, 'Shop');
-  const details = await (await call('GET', '/api/webhook-details', null, { cookie })).json();
+  const { webhook: details, owner } = await (await call('GET', '/api/overview', null, { cookie })).json();
+  assert.equal(owner, true);
   assert.equal(details.callbackUrl, 'https://portal.example/webhooks/meta');
   const check = await call('GET', `/webhooks/meta?hub.mode=subscribe&hub.verify_token=${details.verifyToken}&hub.challenge=77`);
   assert.equal(await check.text(), '77');

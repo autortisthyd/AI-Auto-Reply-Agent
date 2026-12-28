@@ -51,14 +51,14 @@ function webhook(payload, secret) {
 }
 
 test('the portal needs a login', async () => {
-  assert.equal((await api('GET', '/accounts')).status, 401);
+  assert.equal((await api('GET', '/overview')).status, 401);
   assert.equal((await api('POST', '/login', { password: 'wrong' })).status, 401);
   const login = await api('POST', '/login', { password: 'a-test-password' });
   assert.equal(login.status, 200);
   assert.match(login.cookie, /HttpOnly/i);
   assert.match(login.cookie, /SameSite=Strict/i);
   cookie = login.cookie.split(';')[0];
-  assert.equal((await api('GET', '/accounts')).status, 200);
+  assert.equal((await api('GET', '/overview')).status, 200);
   assert.equal((await api('POST', '/accounts', { name: 'X' }, { 'x-requested-with': '' })).status, 403);
 });
 
@@ -116,8 +116,8 @@ test('webhook verification, connecting a page and test chat', async () => {
   assert.equal((await api('POST', `/accounts/${account.id}/connections`, { platform: 'facebook', token: 'FB1' })).status, 409);
   const testChat = () => api('POST', `/accounts/${account.id}/test-chat`, { history: [{ author: 'customer', text: 'hi' }] });
   assert.equal((await testChat()).status, 503);
-  assert.equal((await api('PUT', '/ai', { service: 'gemini', key: 'bad' })).status, 400);
-  const saved = await api('PUT', '/ai', { service: 'gemini', key: 'top-secret' });
+  assert.equal((await api('PUT', `/accounts/${account.id}/ai`, { service: 'gemini', key: 'bad' })).status, 400);
+  const saved = await api('PUT', `/accounts/${account.id}/ai`, { service: 'gemini', key: 'top-secret' });
   assert.ok(saved.status === 200 && !JSON.stringify(saved.data).includes('top-secret'));
   const chat = await api('POST', `/accounts/${account.id}/test-chat`, { history: [{ author: 'customer', text: 'hi' }] });
   assert.equal(chat.data.text, 'Gamma: ');
@@ -131,7 +131,54 @@ test('Meta app secrets typed in the portal are used and never shown', async () =
   assert.equal((await api('PUT', '/meta-secrets', { metaAppSecret: typed })).status, 200);
   assert.equal((await webhook({ object: 'page', entry: [] }, typed)).status, 200);
   assert.equal((await webhook({ object: 'instagram', entry: [] }, 'ig')).status, 200);
-  assert.ok(!JSON.stringify((await api('GET', '/webhook-details')).data).includes(typed));
+  assert.ok(!JSON.stringify((await api('GET', '/overview')).data).includes(typed));
+});
+
+test('a business password opens that business and nothing else', async () => {
+  const owner = cookie;
+  const add = (name, password) => api('POST', '/accounts', { name, password });
+  const { data: a } = await add('Tyres', 'tyres-password-1');
+  const { data: b } = await add('Films', 'films-password-1');
+  assert.ok(a.has_password && !('password_hash' in a));
+  assert.equal((await add('Copy', 'tyres-password-1')).status, 409);
+  assert.equal((await add('Copy', 'a-test-password')).status, 409, 'the owner\'s password cannot be reused');
+  assert.equal((await add('Copy', 'short')).status, 400);
+  store.saveDocument(a.id, 'tyre prices', 'MRF 5000');
+  store.saveDocument(b.id, 'film prices', 'PPF 90000');
+
+  const login = async (password) => {
+    const result = await api('POST', '/login', { password });
+    if (result.status === 200) cookie = result.cookie.split(';')[0];
+    return result.status;
+  };
+  assert.equal(await login('tyres-password-1'), 200);
+  const { data: seen } = await api('GET', `/overview?account=${b.id}`);
+  assert.deepEqual([seen.owner, seen.accounts.map((x) => x.name), seen.account.id, seen.documents.map((d) => d.name)], [false, ['Tyres'], a.id, ['tyre prices']]);
+  assert.ok(seen.webhook === undefined && !JSON.stringify(seen).includes('password_hash') && !JSON.stringify(seen).includes('Films'));
+  assert.equal((await api('PUT', `/accounts/${a.id}/ai`, { service: 'gemini', key: 'own' })).status, 200);
+  for (const [method, path, body] of [
+    ['GET', `/accounts/${b.id}`], ['GET', `/accounts/${b.id}/documents`], ['GET', `/accounts/${b.id}/conversations`],
+    ['PUT', `/accounts/${b.id}/ai`, { service: 'gemini', key: 'x' }], ['POST', `/accounts/${b.id}/documents/text`, { name: 'x', text: 'y' }],
+    ['PUT', `/accounts/${b.id}/password`, { password: 'taken-over-now-1' }], ['DELETE', `/accounts/${b.id}`],
+  ]) assert.equal((await api(method, path, body)).status, 404, `${method} ${path}`);
+  for (const [method, path, body] of [
+    ['POST', '/accounts', { name: 'New' }], ['DELETE', `/accounts/${a.id}`], ['PUT', '/meta-secrets', { metaAppSecret: 'ab12'.repeat(8) }],
+    ['PUT', `/accounts/${a.id}/password`, { password: 'my-own-password-1' }], ['PUT', `/accounts/${a.id}/ai`, { service: 'gemini', key: 'x', everyone: true }],
+  ]) assert.equal((await api(method, path, body)).status, 403, `${method} ${path}`);
+
+  const old = cookie;
+  cookie = owner;
+  assert.equal((await api('PUT', `/accounts/${a.id}/password`, { password: 'tyres-password-2' })).status, 200);
+  cookie = old;
+  assert.equal((await api('GET', '/overview')).status, 401, 'the old login has ended');
+  assert.equal(await login('tyres-password-1'), 401);
+  assert.equal(await login('tyres-password-2'), 200);
+  cookie = owner;
+  assert.ok((await api('GET', '/overview')).data.accounts.length > 2);
+  store.setSecret(`ai:${a.id}`, 'x');
+  assert.equal((await api('DELETE', `/accounts/${a.id}`)).status, 200);
+  assert.equal(store.getSecret(`ai:${a.id}`), undefined);
+  assert.equal(await login('tyres-password-2'), 401);
 });
 
 test('contact details are checked and tidied', async () => {

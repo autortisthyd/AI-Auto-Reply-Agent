@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractText } from './documents.js';
 import { parseEvents, validSignature } from './meta.js';
-import { randomToken, sha256, verifyPassword } from './secrets.js';
+import { hashPassword, randomToken, sha256, verifyPassword } from './secrets.js';
 import { REPLY_DELAY } from './worker.js';
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -110,26 +110,33 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
     return match && sha256(match[1]);
   };
 
+  // null for the owner, the business's id for its own password, undefined for a wrong one.
+  const whoseIs = (password, businesses) => (verifyPassword(password, config.passwordHash) ? null
+    : businesses.find(({ hash }) => verifyPassword(password, hash))?.id);
+
   api.post('/login', async (req, res) => {
     const since = Date.now() - LOGIN_WINDOW;
     if (await store.loginFailures(req.ip, since) >= MAX_LOGIN_FAILURES) fail(429, 'Too many attempts. Try again in 15 minutes.');
     const { password } = req.body ?? {};
-    if (typeof password !== 'string' || !verifyPassword(password, config.passwordHash)) {
+    const accountId = typeof password === 'string' ? whoseIs(password, await store.accountPasswords()) : undefined;
+    if (accountId === undefined) {
       await store.addLoginFailure(req.ip, since);
       fail(401, 'Wrong password.');
     }
     const token = randomToken();
     await store.run((s) => {
       s.clearLoginFailures(req.ip);
-      s.addSession(sha256(token), Date.now() + SESSION_LENGTH);
+      s.addSession(sha256(token), Date.now() + SESSION_LENGTH, accountId);
     });
     res.cookie('session', token, { ...cookie, maxAge: SESSION_LENGTH }).json({ ok: true });
   });
 
   api.use(async (req, res, next) => {
     const hash = sessionHash(req);
-    if (!hash || !await store.hasSession(hash)) fail(401, 'Please log in.');
+    const session = hash && await store.getSession(hash);
+    if (!session) fail(401, 'Please log in.');
     req.sessionHash = hash;
+    req.onlyAccount = session.account_id;
     next();
   });
 
@@ -138,17 +145,42 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
     res.clearCookie('session', cookie).json({ ok: true });
   });
 
-  api.get('/webhook-details', async (req, res) => {
-    const saved = await metaSecrets();
+  // A business that logged in with its own password sees and changes only itself.
+  const ownerOnly = (req, res, next) => {
+    if (req.onlyAccount !== null) fail(403, 'Only the owner can do this.');
+    next();
+  };
+  const shown = ({ password_hash: hash, ...account }) => ({ ...account, has_password: Boolean(hash) });
+
+  // Everything the portal shows for one business, in one request, so changing tabs needs no waiting.
+  api.get('/overview', async (req, res) => {
+    const owner = req.onlyAccount === null;
+    const { accounts, account, connections, conversations } = await store.run((s) => {
+      const all = s.listAccounts().filter((a) => owner || a.id === req.onlyAccount).map(shown);
+      const chosen = all.find((a) => a.id === Number(req.query.account)) ?? all[0];
+      return chosen
+        ? { accounts: all, account: shown(s.getAccount(chosen.id)), connections: s.listConnections(chosen.id), conversations: s.listConversations(chosen.id) }
+        : { accounts: all };
+    });
+    const saved = owner && await metaSecrets();
     res.json({
-      callbackUrl: `${config.baseUrl}/webhooks/meta`,
-      verifyToken: config.verifyToken,
-      metaSecretSet: Boolean(saved.metaAppSecret),
-      instagramSecretSet: Boolean(saved.instagramAppSecret),
+      owner,
+      accounts,
+      ...(account && {
+        account: { ...account, connections }, conversations,
+        documents: await store.listDocuments(account.id),
+        ai: await ai.status(account.id) ?? {},
+      }),
+      ...(owner && { webhook: {
+        callbackUrl: `${config.baseUrl}/webhooks/meta`,
+        verifyToken: config.verifyToken,
+        metaSecretSet: Boolean(saved.metaAppSecret),
+        instagramSecretSet: Boolean(saved.instagramAppSecret),
+      } }),
     });
   });
   // Like the AI key, these are never sent back to the browser. An empty box keeps the saved one.
-  api.put('/meta-secrets', async (req, res) => {
+  api.put('/meta-secrets', ownerOnly, async (req, res) => {
     const typed = {};
     for (const name of ['metaAppSecret', 'instagramAppSecret']) {
       const value = String(req.body?.[name] ?? '').trim();
@@ -160,40 +192,38 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
     res.json({ ok: true });
   });
 
-  // The key itself is never sent back to the browser.
-  api.get('/ai', async (req, res) => res.json(await ai.status() ?? {}));
-  api.put('/ai', async (req, res) => {
-    const key = requireText(req.body?.key, 'Key', 500);
-    try {
-      await ai.connect(req.body.service, key);
-    } catch (error) {
-      if (error.status) throw error;
-      log.error(`AI key: ${error.message}`);
-      fail(400, error.kind === 'key' ? 'This key was not accepted. Copy it again. A brand-new key can take a minute to start working.'
-        : error.kind === 'busy' ? 'Google\'s AI is very busy right now. Please try again in a minute.'
-        : error.kind === 'limit' ? 'The key works, but its limit is used up right now. Try again later.'
-          : `The key could not be checked. ${error.message}`);
-    }
-    res.json(await ai.status());
-  });
+  // A password must open one business only, so two can never share one.
+  async function newPassword(password, accountId) {
+    if (typeof password !== 'string' || password.length < 12) fail(400, 'Use at least 12 characters for the password.');
+    const owner = whoseIs(password, (await store.accountPasswords()).filter((p) => p.id !== accountId));
+    if (owner !== undefined) fail(409, 'This password is already used. Choose a different one.');
+    return hashPassword(password);
+  }
 
-  api.get('/accounts', async (req, res) => res.json(await store.listAccounts()));
-  api.post('/accounts', async (req, res) => {
-    res.status(201).json(await store.createAccount(requireText(req.body?.name, 'Business name', 100)));
+  api.post('/accounts', ownerOnly, async (req, res) => {
+    const name = requireText(req.body?.name, 'Business name', 100);
+    const hash = req.body.password ? await newPassword(req.body.password) : null;
+    res.status(201).json(shown(await store.run((s) => {
+      const { id } = s.createAccount(name);
+      if (hash) s.setAccountPassword(id, hash);
+      return s.getAccount(id);
+    })));
   });
 
   const account = express.Router({ mergeParams: true });
   api.use('/accounts/:accountId', async (req, res, next) => {
-    req.account = await store.getAccount(Number(req.params.accountId)) ?? fail(404, 'Account not found.');
+    const id = Number(req.params.accountId);
+    if (req.onlyAccount !== null && req.onlyAccount !== id) fail(404, 'Account not found.');
+    req.account = await store.getAccount(id) ?? fail(404, 'Account not found.');
     next();
   }, account);
 
-  account.get('/', async (req, res) => res.json({ ...req.account, connections: await store.listConnections(req.account.id) }));
+  account.get('/', async (req, res) => res.json({ ...shown(req.account), connections: await store.listConnections(req.account.id) }));
   account.put('/', async (req, res) => {
     const body = req.body ?? {};
     const instructions = typeof body.instructions === 'string' ? body.instructions.trim() : '';
     if (instructions.length > 4000) fail(400, 'Extra guidance is too long (maximum 4000 characters).');
-    res.json(await store.updateAccount(req.account.id, {
+    res.json(shown(await store.updateAccount(req.account.id, {
       name: requireText(body.name, 'Business name', 100),
       tone: requireText(body.tone, 'Tone', 200),
       instructions,
@@ -202,9 +232,32 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
       whatsapp: phoneNumber(body.whatsapp, 'WhatsApp number'),
       map_url: webLink(body.map_url, 'Google Maps link'),
       website: webLink(body.website, 'Website'),
-    }));
+    })));
   });
-  account.delete('/', async (req, res) => {
+  account.put('/password', ownerOnly, async (req, res) => {
+    await store.setAccountPassword(req.account.id, await newPassword(req.body?.password, req.account.id));
+    res.json({ ok: true });
+  });
+  // The key itself is never sent back to the browser.
+  account.put('/ai', async (req, res) => {
+    const key = requireText(req.body?.key, 'Key', 500);
+    const everyone = req.body.everyone === true;
+    if (everyone && req.onlyAccount !== null) fail(403, 'Only the owner can do this.');
+    try {
+      await ai.connect(req.body.service, key, everyone ? undefined : req.account.id);
+    } catch (error) {
+      if (error.status) throw error;
+      log.error(`AI key: ${error.message}`);
+      fail(400, error.kind === 'key' ? 'This key was not accepted. Copy it again. A brand-new key can take a minute to start working.'
+        : error.kind === 'busy' ? 'Google\'s AI is very busy right now. Please try again in a minute.'
+        : error.kind === 'limit' ? 'The key works, but its limit is used up right now. Try again later.'
+          : `The key could not be checked. ${error.message}`);
+    }
+    // A key for everyone replaces this business's own one.
+    if (everyone) await store.deleteSecret(`ai:${req.account.id}`);
+    res.json(await ai.status(req.account.id));
+  });
+  account.delete('/', ownerOnly, async (req, res) => {
     await store.deleteAccount(req.account.id);
     res.json({ ok: true });
   });
@@ -248,7 +301,7 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
 
   // Test chat: nothing is stored or sent to Meta.
   account.post('/test-chat', async (req, res) => {
-    if (!await ai.status()) fail(503, 'Add your AI key in Settings first.');
+    if (!await ai.status(req.account.id)) fail(503, 'Add your AI key in Settings first.');
     const history = Array.isArray(req.body?.history) ? req.body.history.slice(-30) : [];
     const valid = history.every((m) => ['customer', 'ai'].includes(m?.author) && typeof m.text === 'string' && m.text.trim());
     if (!valid || history.at(-1)?.author !== 'customer') fail(400, 'Type a message first.');

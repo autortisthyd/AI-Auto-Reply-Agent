@@ -39,7 +39,7 @@ export function createStore(db, encryptionKey, now = Date.now) {
       FROM accounts a ORDER BY a.id`),
     getAccount: (id) => get('SELECT * FROM accounts WHERE id = ?', id),
     createAccount(name) {
-      const { lastInsertRowid } = run('INSERT INTO accounts (name, created_at) VALUES (?, ?)', name, now());
+      const { lastInsertRowid } = run('INSERT INTO accounts (name, enabled, created_at) VALUES (?, 1, ?)', name, now());
       return store.getAccount(lastInsertRowid);
     },
     updateAccount(id, { name, tone, instructions, enabled, phone = '', whatsapp = '', map_url = '', website = '' }) {
@@ -51,7 +51,18 @@ export function createStore(db, encryptionKey, now = Date.now) {
       });
       return store.getAccount(id);
     },
-    deleteAccount: (id) => run('DELETE FROM accounts WHERE id = ?', id).changes > 0,
+    // Ids can be used again, so nothing that belongs to the old account may stay behind.
+    deleteAccount: (id) => transaction(() => {
+      run('DELETE FROM sessions WHERE account_id = ?', id);
+      run('DELETE FROM secrets WHERE name = ?', `ai:${id}`);
+      return run('DELETE FROM accounts WHERE id = ?', id).changes > 0;
+    }),
+    accountPasswords: () => all('SELECT id, password_hash AS hash FROM accounts WHERE password_hash IS NOT NULL ORDER BY id'),
+    // Everyone who logged in with the old password is logged out.
+    setAccountPassword: (id, hash) => transaction(() => {
+      run('UPDATE accounts SET password_hash = ? WHERE id = ?', hash, id);
+      run('DELETE FROM sessions WHERE account_id = ?', id);
+    }),
 
     // Documents
     listDocuments: (accountId) => all(
@@ -216,6 +227,7 @@ export function createStore(db, encryptionKey, now = Date.now) {
       const row = get('SELECT value FROM secrets WHERE name = ?', name);
       return row && decrypt(row.value, encryptionKey);
     },
+    deleteSecret: (name) => run('DELETE FROM secrets WHERE name = ?', name),
     setSecret: (name, value) => run(
       'INSERT INTO secrets VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value', name, encrypt(value, encryptionKey)),
 
@@ -232,11 +244,11 @@ export function createStore(db, encryptionKey, now = Date.now) {
     clearLoginFailures: (ip) => run('DELETE FROM login_failures WHERE ip = ?', ip),
 
     // Portal sessions
-    addSession: (hash, expiresAt) => {
+    addSession: (hash, expiresAt, accountId = null) => {
       run('DELETE FROM sessions WHERE expires_at < ?', now());
-      run('INSERT INTO sessions VALUES (?, ?)', hash, expiresAt);
+      run('INSERT INTO sessions (token_hash, expires_at, account_id) VALUES (?, ?, ?)', hash, expiresAt, accountId);
     },
-    hasSession: (hash) => Boolean(get('SELECT 1 FROM sessions WHERE token_hash = ? AND expires_at > ?', hash, now())),
+    getSession: (hash) => get('SELECT account_id FROM sessions WHERE token_hash = ? AND expires_at > ?', hash, now()),
     deleteSession: (hash) => run('DELETE FROM sessions WHERE token_hash = ?', hash),
   };
   return store;

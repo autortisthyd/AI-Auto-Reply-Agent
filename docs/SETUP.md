@@ -24,6 +24,8 @@ Choose one of the two.
 2. Connect the GitHub repository. Every push to `main` puts the new version online.
 3. Open the address, log in, and add your business, documents and AI key there. Nothing is copied from your computer.
 
+`PORTAL_PASSWORD` is the owner's password: it shows every business. Each business can also have its own password, set in its **Settings** or when it is added. That password opens only that business, with its documents and AI key already there.
+
 How it works there: Netlify runs the portal only when a request arrives. The database is one file in Netlify Blobs, and document texts are separate files. A small job runs every ten minutes to finish replies that were cut off, renew Instagram tokens and keep one database copy for each of the last seven days.
 
 Each update uses Netlify credits. If a free account runs out of credits, Netlify pauses the project and customers get no replies.

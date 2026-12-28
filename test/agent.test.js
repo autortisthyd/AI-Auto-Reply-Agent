@@ -6,6 +6,8 @@ import { createAgent } from '../src/agent.js';
 import { createAi, createClaude, createGemini } from '../src/ai.js';
 import { setup } from './helpers.js';
 
+const forAnyone = (ask) => (accountId, ...args) => ask(...args);
+
 const account = { name: 'Dia', tone: 'Friendly', instructions: '' };
 const documents = [{ id: 7, name: 'prices.txt', text: 'Turbo Fan | Price: ₹4,999 | Warranty: 2 years' }];
 const ask = (text) => [{ author: 'customer', text }];
@@ -27,7 +29,7 @@ async function withClaude(replies, work, stop = 'end_turn') {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const client = new Anthropic({ apiKey: 'test', baseURL: `http://127.0.0.1:${server.address().port}`, maxRetries: 0 });
   try {
-    await work(createAgent({ ask: createClaude({ client, model: 'claude-opus-5-6' }) }), requests);
+    await work(createAgent({ ask: forAnyone(createClaude({ client, model: 'claude-opus-5-6' })) }), requests);
   } finally {
     server.closeAllConnections();
     server.close();
@@ -93,7 +95,7 @@ function geminiAgent(status, data, calls = []) {
     calls.push({ url, headers: options.headers, body: JSON.parse(options.body) });
     return new Response(JSON.stringify(data), { status });
   };
-  return createAgent({ ask: createGemini({ key: 'secret', model: 'gemini-3.5-flash-lite', fetch }) });
+  return createAgent({ ask: forAnyone(createGemini({ key: 'secret', model: 'gemini-3.5-flash-lite', fetch })) });
 }
 const candidate = (value, finishReason = 'STOP') => ({ candidates: [{ finishReason, content: { parts: [
   { thought: true, text: 'thinking' }, { text: typeof value === 'string' ? value : JSON.stringify(value) }] } }] });
@@ -133,9 +135,11 @@ test('a key is saved, encrypted, only after it works', async () => {
   assert.equal(await ai.status(), null);
   await assert.rejects(ai.connect('constructor', 'x'), /Choose/);
   await ai.connect('gemini', 'good-key');
-  assert.deepEqual(await ai.ask(), { ok: 'good-key' });
+  assert.deepEqual(await ai.ask(1), { ok: 'good-key' });
   await ai.connect('gemini', 'newer-key');
-  assert.deepEqual(await ai.ask(), { ok: 'newer-key' });
+  assert.deepEqual(await ai.ask(1), { ok: 'newer-key' });
+  await ai.connect('gemini', 'own-key', 2);
+  assert.deepEqual([await ai.ask(1), await ai.ask(2)], [{ ok: 'newer-key' }, { ok: 'own-key' }]);
   assert.ok(!db.prepare('SELECT value FROM secrets').get().value.includes('key'));
 });
 
