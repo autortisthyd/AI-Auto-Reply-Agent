@@ -1,0 +1,147 @@
+import crypto from 'node:crypto';
+
+const HOSTS = { facebook: 'https://graph.facebook.com', instagram: 'https://graph.instagram.com' };
+const FIELDS = { facebook: 'messages,message_echoes', instagram: 'messages' };
+
+export class MetaError extends Error {
+  // retry: true only when Meta clearly did not accept the request.
+  constructor(message, { retry = false, uncertain = false, status = 502 } = {}) {
+    super(message);
+    Object.assign(this, { retry, uncertain, status });
+  }
+}
+
+export function validSignature(rawBody, header, secrets) {
+  if (!header?.startsWith('sha256=')) return false;
+  const given = Buffer.from(header.slice(7), 'hex');
+  return secrets.filter(Boolean).some((secret) => {
+    const expected = crypto.createHmac('sha256', secret).update(rawBody).digest();
+    return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  });
+}
+
+// Turns a webhook body into simple events: { platform, pageId, customerId, mid, text, at, echo }.
+export function parseEvents(body) {
+  const platform = { page: 'facebook', instagram: 'instagram' }[body?.object];
+  if (!platform || !Array.isArray(body.entry)) return [];
+  return body.entry.flatMap((entry) => (entry.messaging ?? []).flatMap((event) => {
+    const { message } = event;
+    if (!message?.mid || message.is_deleted || message.is_self) return [];
+    const kinds = (message.attachments ?? []).map((a) => `[${a.type ?? 'attachment'}]`);
+    const text = [message.text, ...kinds].filter(Boolean).join(' ').trim();
+    if (!text) return [];
+    const echo = Boolean(message.is_echo);
+    return [{
+      platform,
+      pageId: String(entry.id),
+      customerId: String(echo ? event.recipient.id : event.sender.id),
+      mid: message.mid,
+      text,
+      at: Number(event.timestamp) || Date.now(),
+      echo,
+      ...(echo && { body: message.text ?? '' }),
+    }];
+  }));
+}
+
+export const BUTTON_TEXT_LIMIT = 640;
+
+export function splitMessage(platform, text, limit = 2000) {
+  const fits = (s) => s.length <= limit && (platform !== 'instagram' || Buffer.byteLength(s) <= 1000);
+  const pieces = [];
+  let piece = '';
+  for (const word of text.trim().split(/(?<=\s)/)) {
+    if (fits((piece + word).trimEnd())) { piece += word; continue; }
+    if (piece.trim()) pieces.push(piece.trim());
+    piece = '';
+    // A single word longer than the limit is cut between characters.
+    for (const { segment } of new Intl.Segmenter().segment(word)) {
+      if (!fits(piece + segment)) { pieces.push(piece); piece = ''; }
+      piece += segment;
+    }
+  }
+  if (piece.trim()) pieces.push(piece.trim());
+  return pieces;
+}
+
+export function createMeta({ version = 'v27.0', fetch = globalThis.fetch } = {}) {
+  async function call(platform, path, token, { method = 'GET', query = {}, body, versioned = true } = {}) {
+    const url = new URL(`${HOSTS[platform]}${versioned ? `/${version}` : ''}${path}`);
+    for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+    let response;
+    try {
+      response = await fetch(url, {
+        method,
+        headers: { authorization: `Bearer ${token}`, ...(body && { 'content-type': 'application/json' }) },
+        body: body && JSON.stringify(body),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      throw new MetaError('Could not reach Meta.', { uncertain: true });
+    }
+    const data = await response.json().catch(() => ({}));
+    if (response.ok && !data.error) return data;
+    const detail = data.error?.message ?? `HTTP ${response.status}`;
+    throw new MetaError(`Meta refused the request: ${detail}`, {
+      retry: response.status === 429 || Boolean(data.error?.is_transient) || [4, 32, 613].includes(data.error?.code),
+      uncertain: response.status >= 500 && !data.error,
+    });
+  }
+
+  return {
+    // Checks a token, finds the page it belongs to and subscribes this app to its messages.
+    async connect(platform, token) {
+      const me = await call(platform, '/me', token, {
+        query: { fields: platform === 'facebook' ? 'id,name' : 'user_id,username' },
+      });
+      const externalId = String((platform === 'facebook' ? me.id : me.user_id) ?? '');
+      if (!externalId) throw new MetaError('Meta did not return an account for this token.', { status: 400 });
+      await call(platform, `/${externalId}/subscribed_apps`, token, {
+        method: 'POST', query: { subscribed_fields: FIELDS[platform] },
+      });
+      return { platform, externalId, name: me.name ?? me.username ?? externalId, token };
+    },
+
+    async sendText(connection, customerId, text, buttons = []) {
+      const meta = buttons
+        .filter((b) => b.url || connection.platform === 'facebook') // Instagram has no call button.
+        .map((b) => (b.url ? { type: 'web_url', url: b.url, title: b.title } : { type: 'phone_number', payload: b.phone, title: b.title }));
+      const message = meta.length
+        ? { attachment: { type: 'template', payload: { template_type: 'button', text, buttons: meta } } }
+        : { text };
+      const data = await call(connection.platform, `/${connection.external_id}/messages`, connection.token, {
+        method: 'POST',
+        body: {
+          recipient: { id: customerId },
+          message,
+          ...(connection.platform === 'facebook' && { messaging_type: 'RESPONSE' }),
+        },
+      });
+      return data.message_id;
+    },
+
+    async showTyping(connection, customerId) {
+      if (connection.platform !== 'facebook') return;
+      await call('facebook', `/${connection.external_id}/messages`, connection.token, {
+        method: 'POST', body: { recipient: { id: customerId }, sender_action: 'typing_on' },
+      }).catch(() => {});
+    },
+
+    async customerName(connection, customerId) {
+      const fields = connection.platform === 'facebook' ? 'first_name,last_name' : 'name,username';
+      try {
+        const p = await call(connection.platform, `/${customerId}`, connection.token, { query: { fields } });
+        return [p.first_name, p.last_name].filter(Boolean).join(' ') || p.name || p.username || null;
+      } catch {
+        return null;
+      }
+    },
+
+    async refreshInstagramToken(token) {
+      const data = await call('instagram', '/refresh_access_token', token, {
+        versioned: false, query: { grant_type: 'ig_refresh_token', access_token: token },
+      });
+      return data.access_token;
+    },
+  };
+}

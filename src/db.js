@@ -1,0 +1,92 @@
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS accounts (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  tone TEXT NOT NULL DEFAULT 'Friendly and professional',
+  instructions TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS documents (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  text TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS documents_account ON documents(account_id);
+CREATE TABLE IF NOT EXISTS connections (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL CHECK (platform IN ('facebook', 'instagram')),
+  external_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  token TEXT NOT NULL,
+  token_updated_at INTEGER NOT NULL,
+  error TEXT,
+  UNIQUE (platform, external_id),
+  UNIQUE (account_id, platform)
+);
+CREATE TABLE IF NOT EXISTS conversations (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL,
+  customer_id TEXT NOT NULL,
+  customer_name TEXT,
+  mode TEXT NOT NULL DEFAULT 'ai' CHECK (mode IN ('ai', 'human')),
+  flag TEXT,
+  due_at INTEGER,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  introduced INTEGER NOT NULL DEFAULT 0,
+  last_customer_at INTEGER,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (account_id, platform, customer_id)
+);
+CREATE INDEX IF NOT EXISTS conversations_due ON conversations(due_at) WHERE due_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY,
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  author TEXT NOT NULL CHECK (author IN ('customer', 'ai', 'human')),
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('done', 'sending', 'failed')),
+  sources TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation_id, created_at);
+CREATE TABLE IF NOT EXISTS meta_ids (
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  mid TEXT NOT NULL,
+  PRIMARY KEY (conversation_id, mid)
+);
+CREATE TABLE IF NOT EXISTS secrets (
+  name TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  expires_at INTEGER NOT NULL
+);
+`;
+
+export function openDb(file) {
+  if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+  db.exec(SCHEMA);
+  // Columns added after the first version, so existing data is kept.
+  for (const [table, column, type] of [
+    ['accounts', 'phone', "TEXT NOT NULL DEFAULT ''"],
+    ['accounts', 'whatsapp', "TEXT NOT NULL DEFAULT ''"],
+    ['accounts', 'map_url', "TEXT NOT NULL DEFAULT ''"],
+    ['accounts', 'website', "TEXT NOT NULL DEFAULT ''"],
+    ['messages', 'buttons', "TEXT NOT NULL DEFAULT '[]'"],
+  ]) {
+    const exists = db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column);
+    if (!exists) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
+  return db;
+}

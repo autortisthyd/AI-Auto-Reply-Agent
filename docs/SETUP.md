@@ -1,0 +1,66 @@
+# Setup guide
+
+Enter keys and tokens only in the setup command and the portal. Never paste them in chat or email.
+
+## 1. Try it on your computer
+
+1. In the project folder run `npm install`, then `npm run setup`. Choose a portal password and press Enter to skip the Meta secrets for now.
+2. Get an AI key: free from [Google AI Studio](https://aistudio.google.com/apikey), or paid from the [Claude Console](https://platform.claude.com).
+3. Run `npm start` and open http://localhost:3000.
+4. Add your business. In **Settings**, choose **Add key** and paste the AI key.
+5. Upload the business's documents and ask questions in **Test chat**. Try prices, warranty, a product you do not sell, and a complaint.
+
+## 2. Put it on a server
+
+You need a small Ubuntu VPS and a domain or subdomain pointing to it, for example `agent.yourdomain.com`.
+
+1. Install Node.js 22.13 or newer and Caddy.
+2. Create the user and folder: `sudo useradd --system --create-home --home-dir /opt/reply-desk replydesk`.
+3. Copy the project there, without `node_modules`, `data` or `.env`. Make `replydesk` its owner.
+4. As `replydesk`, in that folder, run `mkdir -p data`, `npm ci --omit=dev` and `npm run setup`. Enter the full `https://` address when asked.
+5. Copy `deploy/reply-desk.service` to `/etc/systemd/system/`, then run `sudo systemctl enable --now reply-desk`.
+6. Put your address in `deploy/Caddyfile`, copy it to `/etc/caddy/Caddyfile`, then run `sudo systemctl reload caddy`.
+7. Open the address and log in.
+8. Turn on automatic backups with your hosting company, and keep a private copy of `.env`.
+
+After changing settings with `npm run setup`, run `sudo systemctl restart reply-desk`.
+
+## 3. Create the Meta app
+
+One Meta app serves every business in the portal. Meta moves its menus around, so names may differ slightly.
+
+1. At [developers.facebook.com](https://developers.facebook.com/apps), create a **Business** app and add **Messenger** and **Instagram** (API setup with Instagram login).
+2. Copy the app secret from **App settings > Basic**, and the Instagram app secret from the Instagram setup page. Enter both with `npm run setup` on the server, then restart.
+3. In the portal, open **Settings > Webhook details**. Enter that callback URL and verify token in the webhook section of both Messenger and Instagram.
+4. Subscribe Messenger to `messages` and `message_echoes`, and Instagram to `messages`.
+
+## 4. Connect a business
+
+- **Facebook:** in the Messenger settings, add the Page and generate its access token. It needs `pages_messaging` and `pages_manage_metadata`.
+- **Instagram:** use a Business or Creator account. Add it on the Instagram setup page and generate its token. In the Instagram app, allow access to messages under the connected tools setting.
+
+Paste each token in that business's **Settings** in the portal. Then switch on **Automatic replies**.
+
+Instagram tokens last 60 days. The portal renews them while the server is running.
+
+## 5. Go live
+
+1. While the app is unpublished, Facebook only delivers messages from people with a role on the app. Add a second account as a tester and send it real questions. Meta's documentation says Instagram needs a published app before messages arrive.
+2. Request Advanced Access through App Review for `pages_messaging`, `pages_manage_metadata`, `instagram_business_basic` and `instagram_business_manage_messages`. Meta asks for a screen recording, a privacy policy address and possibly business verification.
+3. Publish the app once approved.
+
+## How it behaves
+
+- It replies about one second after a customer stops typing, plus the time the AI takes.
+- If the documents do not cover a question, it says your team will follow up and marks the chat **Needs you**.
+- Complaints, refunds and requests for a person stop the assistant in that chat until you hand it back.
+- Replying from the Facebook or Instagram app also takes over the chat.
+- Meta allows normal replies only within 24 hours of the customer's last message.
+- It cannot open photos or voice notes.
+
+## AI service and costs
+
+- **Gemini free option:** the default model is `gemini-3.5-flash-lite`. Google sets a daily limit, shown in AI Studio. Google may use free-tier content to improve its products and people may review it, and it asks you not to send personal information. Use it for testing, and move to a paid key before real customers write in.
+- **Claude:** paid by use. The default model is `claude-opus-5-6`, which requires Anthropic to retain API data for 30 days.
+
+To use another model, set `GEMINI_MODEL` or `CLAUDE_MODEL` in `.env`, restart, and repeat your questions in Test chat.

@@ -1,0 +1,20 @@
+[Unit]
+Description=Reply Desk
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=replydesk
+WorkingDirectory=/opt/reply-desk
+ExecStart=/usr/bin/npm start
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/reply-desk/data
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,5 @@
+# Replace with your portal's address. Caddy gets and renews the HTTPS certificate itself.
+agent.example.com {
+	encode gzip
+	reverse_proxy 127.0.0.1:3000
+}
