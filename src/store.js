@@ -1,7 +1,7 @@
 import { encrypt, decrypt } from './secrets.js';
 
 // After someone on the team replies, the assistant leaves that chat to them for this long.
-const PAUSE = 30 * 60_000;
+const PAUSE = 3 * 60_000;
 const TAKEN_FOR = 90_000;
 
 // Every function that touches business data takes the account id, so one
@@ -124,6 +124,17 @@ export function createStore(db, encryptionKey, now = Date.now) {
     messages: (conversationId, limit = 100) => all(`
       SELECT * FROM (SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, id DESC LIMIT ?)
       ORDER BY created_at, id`, conversationId, limit).map((m) => ({ ...m, sources: JSON.parse(m.sources), buttons: JSON.parse(m.buttons) })),
+    // Days are counted in the viewer's own time zone. Offset is in minutes, 330 for India.
+    listDays: (accountId, offset) => all(`
+      SELECT date(m.created_at / 1000 + ? * 60, 'unixepoch') AS day, count(DISTINCT c.id) AS customers,
+        sum(m.author = 'customer') AS received, sum(m.author = 'ai' AND m.status = 'done') AS assistant, sum(m.author = 'human' AND m.status = 'done') AS team
+      FROM messages m JOIN conversations c ON c.id = m.conversation_id
+      WHERE c.account_id = ? GROUP BY day ORDER BY day DESC LIMIT 90`, offset, accountId),
+    dayMessages: (accountId, day, offset) => all(`
+      SELECT m.*, c.customer_name, c.platform FROM messages m JOIN conversations c ON c.id = m.conversation_id
+      WHERE c.account_id = ? AND m.created_at >= unixepoch(?) * 1000 - ? * 60000 AND m.created_at < (unixepoch(?) + 86400) * 1000 - ? * 60000
+      ORDER BY m.conversation_id, m.created_at, m.id LIMIT 2000`, accountId, day, offset, day, offset)
+      .map((m) => ({ ...m, sources: JSON.parse(m.sources), buttons: JSON.parse(m.buttons) })),
     openConversation(accountId, platform, customerId) {
       run(`INSERT INTO conversations (account_id, platform, customer_id, updated_at) VALUES (?, ?, ?, ?)
            ON CONFLICT DO NOTHING`, accountId, platform, customerId, now());

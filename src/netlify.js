@@ -24,11 +24,12 @@ function start(env = process.env) {
   started ??= (async () => {
     const store = createCloudStore({ blobs: getStore({ name: 'reply-desk', consistency: 'strong' }), encryptionKey: env.ENCRYPTION_KEY });
     const ai = createAi({ store, env });
-    const meta = createMeta({ version: env.META_API_VERSION || 'v27.0' });
+    const baseUrl = (env.BASE_URL || env.URL || 'http://localhost').replace(/\/+$/, '');
+    const meta = createMeta({ version: env.META_API_VERSION || 'v27.0', baseUrl });
     const agent = createAgent({ ask: ai.ask });
     const worker = createWorker({ store, agent, meta });
     const app = createApp({ store, ai, agent, meta, worker, config: {
-      baseUrl: (env.BASE_URL || env.URL || 'http://localhost').replace(/\/+$/, ''),
+      baseUrl,
       passwordHash: hashPassword(env.PORTAL_PASSWORD),
       verifyToken: env.VERIFY_TOKEN || sha256(`verify:${env.ENCRYPTION_KEY}`).slice(0, 32),
       metaAppSecret: env.META_APP_SECRET,

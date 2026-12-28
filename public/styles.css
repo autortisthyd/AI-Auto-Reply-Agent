@@ -121,3 +121,13 @@ a { color: var(--accent); }
 .buttons a { border: 1px solid var(--accent); border-radius: var(--radius); padding: 7px 14px; text-decoration: none; font-weight: 550; background: var(--panel); }
 .buttons a:hover { background: var(--tint); }
 .out .buttons { justify-content: flex-end; }
+
+.setup { margin-bottom: 18px; }
+.setup ol { margin: 0; padding: 0; list-style: none; counter-reset: step; }
+.setup li { counter-increment: step; display: grid; grid-template-columns: 28px 1fr auto; gap: 12px; align-items: center; padding: 11px 0; border-top: 1px solid var(--line); }
+.setup li::before { content: counter(step); width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--page); font-weight: 650; font-size: 13px; }
+.setup .done::before { content: "\2713"; background: var(--accent); color: #fff; }
+.day { border-top: 1px solid var(--line); padding-top: 12px; }
+.day summary { font-size: 15px; }
+.day summary strong { color: var(--ink); }
+.talk { display: flex; flex-direction: column; gap: 12px; padding: 14px 4px; }

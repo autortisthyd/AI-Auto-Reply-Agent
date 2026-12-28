@@ -53,6 +53,12 @@ export function splitMessage(platform, text, limit = 2000) {
   let piece = '';
   for (const word of text.trim().split(/(?<=\s)/)) {
     if (fits((piece + word).trimEnd())) { piece += word; continue; }
+    // A list is cut between its lines, unless that would leave a very short message.
+    const line = piece.lastIndexOf('\n');
+    const cut = line > piece.length / 2 ? line : piece.length;
+    if (piece.trim()) pieces.push(piece.slice(0, cut).trim());
+    piece = piece.slice(cut).trimStart();
+    if (fits((piece + word).trimEnd())) { piece += word; continue; }
     if (piece.trim()) pieces.push(piece.trim());
     piece = '';
     // A single word longer than the limit is cut between characters.
@@ -65,7 +71,7 @@ export function splitMessage(platform, text, limit = 2000) {
   return pieces;
 }
 
-export function createMeta({ version = 'v27.0', fetch = globalThis.fetch } = {}) {
+export function createMeta({ version = 'v27.0', fetch = globalThis.fetch, baseUrl = '' } = {}) {
   async function call(path, token, { method = 'GET', query = {}, body } = {}) {
     const url = new URL(`${HOST}/${version}${path}`);
     for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
@@ -132,8 +138,11 @@ export function createMeta({ version = 'v27.0', fetch = globalThis.fetch } = {})
     },
 
     async sendText(connection, customerId, text, buttons = []) {
+      // Instagram has no call button, so there it opens our page with one. Meta accepts only https links.
+      const callPage = baseUrl.startsWith('https://') && connection.account_id ? `${baseUrl}/call/${connection.account_id}` : '';
       const meta = buttons
-        .filter((b) => b.url || connection.platform === 'facebook') // Instagram has no call button.
+        .map((b) => (b.phone && connection.platform !== 'facebook' ? { title: b.title, url: callPage } : b))
+        .filter((b) => b.url || b.phone)
         .map((b) => (b.url ? { type: 'web_url', url: b.url, title: b.title } : { type: 'phone_number', payload: b.phone, title: b.title }));
       const message = meta.length
         ? { attachment: { type: 'template', payload: { template_type: 'button', text, buttons: meta } } }

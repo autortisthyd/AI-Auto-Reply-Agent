@@ -1,7 +1,7 @@
 const root = document.querySelector('#app');
-const TABS = { documents: 'Documents', test: 'Test chat', inbox: 'Inbox', settings: 'Settings' };
+const TABS = { documents: 'Documents', test: 'Test chat', inbox: 'Inbox', history: 'History', settings: 'Settings' };
 const PLATFORM = { facebook: 'Facebook', instagram: 'Instagram' };
-const EMPTY = { owner: false, accounts: [], accountId: null, tab: 'documents', chatId: null, flagged: false, tests: {}, saved: {}, chats: {} };
+const EMPTY = { owner: false, accounts: [], accountId: null, tab: 'documents', chatId: null, flagged: false, tests: {}, saved: {}, chats: {}, days: {}, day: null };
 const state = structuredClone(EMPTY);
 let stopPolling = () => {};
 
@@ -97,20 +97,32 @@ async function start() {
   render();
 }
 
+// A password box that can fill itself with a strong one. It is shown, so it can be written down.
+function passwordField(label, help) {
+  const input = h('input', { type: 'password', required: true, minLength: 12, maxLength: 200, autocomplete: 'new-password' });
+  const make = h('button', { type: 'button', onclick: () => {
+    const letters = 'abcdefghjkmnpqrstuvwxyz23456789';
+    const pick = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => letters[n % letters.length]).join('');
+    input.value = [pick(), pick(), pick(), pick()].join('-');
+    input.type = 'text';
+    notify('Write this password down before you save.');
+  } }, 'Make a password for me');
+  return { input, box: h('div', { className: 'stack' }, field(label, input, help), h('div', {}, make)) };
+}
+
 function addAccount() {
   const name = h('input', { required: true, maxLength: 100 });
-  const password = h('input', { type: 'password', required: true, minLength: 12, maxLength: 200, autocomplete: 'new-password' });
-  dialog('Add a business', h('div', { className: 'stack' }, field('Business name', name),
-    field('Password for this business', password, 'At least 12 characters. Logging in with it opens only this business.')), 'Add business', async () => {
+  const { input: password, box } = passwordField('Password for this business', 'At least 12 characters. Logging in with it opens only this business.');
+  dialog('Add a business', h('div', { className: 'stack' }, field('Business name', name), box), 'Add business', async () => {
     const account = await api('POST', '/accounts', { name: name.value, password: password.value });
-    Object.assign(state, { accountId: account.id, tab: 'documents', chatId: null });
+    Object.assign(state, { accountId: account.id, tab: 'documents', chatId: null, day: null });
     await start();
   });
 }
 
 function setPassword(account) {
-  const password = h('input', { type: 'password', required: true, minLength: 12, maxLength: 200, autocomplete: 'new-password' });
-  dialog(`Password for ${account.name}`, field('New password', password, 'At least 12 characters. Anyone logged in with the old one is logged out.'), 'Save', async () => {
+  const { input: password, box } = passwordField('New password', 'At least 12 characters. Anyone logged in with the old one is logged out.');
+  dialog(`Password for ${account.name}`, box, 'Save', async () => {
     await api('PUT', here('/password'), { password: password.value });
     await start();
     notify('Password saved.');
@@ -132,7 +144,7 @@ function sidebar() {
   return h('aside', { className: 'side' },
     h('div', { className: 'brand' }, h('img', { src: 'icon.svg', alt: '' }), 'Reply Desk'),
     h('nav', { 'aria-label': 'Businesses' }, state.accounts.map((a) =>
-      h('button', { className: 'account', 'aria-current': a.id === state.accountId ? 'page' : null, onclick: open({ accountId: a.id, chatId: null }) },
+      h('button', { className: 'account', 'aria-current': a.id === state.accountId ? 'page' : null, onclick: open({ accountId: a.id, chatId: null, day: null }) },
         h('span', {}, a.name),
         h('span', {}, a.flagged ? `${a.flagged} need${a.flagged === 1 ? 's' : ''} you` : a.enabled ? 'Replying' : 'Off')))),
     state.owner && h('div', { className: 'foot' },
@@ -156,7 +168,7 @@ function render() {
     return;
   }
   const { account } = data;
-  const view = { documents: documentsView, test: testView, inbox: inboxView, settings: settingsView }[state.tab](account, data);
+  const view = { documents: documentsView, test: testView, inbox: inboxView, history: historyView, settings: settingsView }[state.tab](account, data);
   const toggle = h('input', { type: 'checkbox', role: 'switch', checked: Boolean(account.enabled), onchange: async () => {
     try {
       await api('PUT', here(), { ...account, enabled: toggle.checked });
@@ -164,14 +176,58 @@ function render() {
       await start();
     } catch (error) { toggle.checked = !toggle.checked; notify(error.message, true); }
   } });
-  root.replaceChildren(h('div', { className: 'shell' }, sidebar(), h('main', { 'data-account': account.id },
+  root.replaceChildren(h('div', { className: 'shell' }, sidebar(), h('main', { 'data-account': account.id }, [
     h('div', { className: 'head' }, h('h1', {}, account.name),
       h('label', { className: 'switch' }, toggle, account.enabled ? 'Automatic replies on' : 'Automatic replies off')),
     h('div', { className: 'tabs', role: 'tablist' }, Object.entries(TABS).map(([key, label]) =>
       h('button', { role: 'tab', 'aria-selected': String(key === state.tab), onclick: open({ tab: key }) }, label))),
-    view)));
+    state.tab === 'documents' && setupGuide(account, data), view].filter(Boolean))));
   if (state.tab === 'inbox') pollInbox();
   root.querySelector('.chat')?.scrollTo(0, 1e6);
+}
+
+// Leads a new business through setup, one step at a time. It goes away once everything is done.
+const ABOUT = 'About ';
+function setupGuide(account, { documents, ai }) {
+  const steps = [
+    ['Business details', 'Your numbers, location and what you do.', account.phone || account.whatsapp, 'Fill in details', () => askDetails(account)],
+    ['Documents', 'Add price lists, products and services, so the assistant can answer from them.', documents.some((d) => !d.name.startsWith(ABOUT)), 'Add documents', () => {
+      open({ tab: 'documents' })();
+      root.querySelector('.teach textarea').focus();
+    }],
+    ['AI key', 'The assistant needs it to write replies.', ai.label, 'Add key', () => addAiKey(account)],
+    ['Facebook or Instagram', 'Connect the page where customers write to you.', account.connections.length, 'Connect', open({ tab: 'settings' })],
+  ];
+  const next = steps.findIndex(([, , done]) => !done);
+  if (next < 0) return null;
+  return h('section', { className: 'panel setup' },
+    h('div', {}, h('h2', {}, `Set up ${account.name}`), h('p', { className: 'muted small' }, `${steps.filter(([, , done]) => done).length} of ${steps.length} done. After that, ask a few questions in Test chat.`)),
+    h('ol', {}, steps.map(([title, text, done, label, go], i) => h('li', { className: done ? 'done' : '' },
+      h('div', {}, h('strong', {}, title), h('div', { className: 'muted small' }, done ? 'Done' : text)),
+      !done && h('button', { className: i === next ? 'primary' : '', onclick: go }, label)))));
+}
+
+function askDetails(account) {
+  const box = (type, value, placeholder) => h('input', { type, value, placeholder });
+  const phone = box('tel', account.phone, '+91 98765 43210');
+  const whatsapp = box('tel', account.whatsapp, '+91 98765 43210');
+  const map = box('url', account.map_url, 'https://maps.app.goo.gl/...');
+  const website = box('url', account.website, 'https://');
+  const assistantName = h('input', { maxLength: 40, value: account.assistant_name, placeholder: 'Preethi' });
+  const [work, address, hours] = [h('textarea', { rows: 3, maxLength: 2000 }), h('input', { maxLength: 300 }), h('input', { maxLength: 200, placeholder: 'Monday to Saturday, 9:30 am to 7:30 pm' })];
+  phone.required = true;
+  dialog(`About ${account.name}`, h('div', { className: 'stack' },
+    field('What does this business do?', work, 'Services, products and anything you do not do.'),
+    field('Address', address), field('Opening hours', hours),
+    field('Phone number', phone), field('WhatsApp number', whatsapp), field('Google Maps link', map), field('Website', website),
+    field('Assistant\'s name', assistantName, 'Customers see this name in replies.')), 'Save', async () => {
+    await api('PUT', here(), { ...account, enabled: Boolean(account.enabled), phone: phone.value, whatsapp: whatsapp.value,
+      map_url: map.value, website: website.value, assistant_name: assistantName.value });
+    const about = [['What we do', work], ['Address', address], ['Opening hours', hours]].filter(([, x]) => x.value.trim()).map(([label, x]) => `${label}: ${x.value.trim()}`);
+    if (about.length) await api('POST', here('/documents/text'), { text: [`${ABOUT}${account.name}`, ...about].join('\n') });
+    await start();
+    notify('Saved.');
+  });
 }
 
 // Documents
@@ -368,7 +424,7 @@ function drawChat(box, c) {
   box.replaceChildren(
     h('div', { className: 'row between' },
       h('div', {}, h('h2', {}, c.customer_name || 'Customer'),
-        h('p', { className: 'muted small' }, c.mode === 'ai' ? 'The assistant is handling this chat' : c.paused_until ? 'Your team replied, so the assistant is waiting 30 minutes' : 'Your team is handling this chat')),
+        h('p', { className: 'muted small' }, c.mode === 'ai' ? 'The assistant is handling this chat' : c.paused_until ? 'Your team replied, so the assistant is waiting 3 minutes' : 'Your team is handling this chat')),
       h('div', { className: 'row' },
         h('button', { className: 'link danger', onclick: () => dialog(`Delete this chat with ${c.customer_name || 'this customer'}?`,
           h('p', {}, 'Every message in this chat is removed from the portal for good. The chat in Facebook or Instagram stays as it is.'), 'Delete chat', async () => {
@@ -388,7 +444,7 @@ function drawChat(box, c) {
         input.value = '';
       } finally { drawChat(box, await getChat()); }
     }) }, input, h('button', { className: 'primary' }, 'Send')),
-    h('p', { className: 'muted small' }, c.mode === 'ai' ? 'If you reply, the assistant leaves this chat to you for 30 minutes.'
+    h('p', { className: 'muted small' }, c.mode === 'ai' ? 'If you reply, the assistant leaves this chat to you for 3 minutes.'
       : 'After you hand back, the assistant answers from the customer\'s next message.'));
   if (typing) input.focus();
   chat.scrollTop = atEnd ? 1e6 : oldChat.scrollTop;
@@ -410,6 +466,44 @@ function pollInbox() {
   const timer = setInterval(refresh, 4000);
   refresh();
   stopPolling = () => { stopped = true; clearInterval(timer); };
+}
+
+// History: what was said on each day
+const dayName = (day) => new Date(`${day}T00:00`).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+function historyView(account) {
+  const list = h('div', { className: 'people' });
+  const chats = h('section', { className: 'panel' });
+  const zone = `?offset=${-new Date().getTimezoneOffset()}`;
+  const known = state.days[account.id] ??= { chats: {} };
+  const draw = () => {
+    const { days } = known;
+    if (!days) { list.replaceChildren(h('p', { className: 'empty' }, 'Loading…')); return; }
+    const day = days.some((d) => d.day === state.day) ? state.day : days[0]?.day;
+    list.replaceChildren(h('div', { className: 'scroll' }, days.length ? days.map((d) =>
+      h('button', { className: 'person', 'aria-current': d.day === day ? 'true' : null, onclick: () => { state.day = d.day; draw(); read(new Event('open')); } },
+        h('strong', {}, dayName(d.day)),
+        h('span', { className: 'muted small' }, `${count(d.customers, 'customer')}, ${count(d.received, 'message')}`),
+        h('span', { className: 'small' }, `${count(d.assistant, 'reply', 'replies')} by the assistant${d.team ? `, ${d.team} by your team` : ''}`)))
+      : h('p', { className: 'empty' }, 'Each day\'s chats will appear here.')));
+    const messages = known.chats[day];
+    if (!day) { chats.replaceChildren(h('p', { className: 'empty' }, 'No chats yet.')); return; }
+    if (!messages) { chats.replaceChildren(h('p', { className: 'empty' }, 'Loading…')); return; }
+    const people = Map.groupBy(messages, (m) => m.conversation_id);
+    chats.replaceChildren(h('h2', {}, dayName(day)), ...[...people].map(([id, all]) => h('details', { className: 'day', open: people.size === 1 },
+      h('summary', {}, h('strong', {}, all[0].customer_name || 'Customer'), ` ${PLATFORM[all[0].platform]}, ${count(all.length, 'message')}`),
+      h('div', { className: 'talk' }, all.map(bubble)),
+      h('div', {}, h('button', { onclick: open({ tab: 'inbox', chatId: id }) }, 'Open in Inbox')))));
+  };
+  const read = action(async () => {
+    known.days = await api('GET', `/accounts/${account.id}/history${zone}`);
+    const day = known.days.some((d) => d.day === state.day) ? state.day : known.days[0]?.day;
+    if (day) known.chats[day] = await api('GET', `/accounts/${account.id}/history/${day}${zone}`);
+    draw();
+  });
+  draw();
+  read(new Event('open'));
+  return h('div', { className: 'inbox' }, list, chats);
 }
 
 // Settings

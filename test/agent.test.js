@@ -53,13 +53,19 @@ test('a fact backed by a document is sent with its source', () => withClaude(
   }));
 
 test('figures without a real quote are replaced by a follow-up message', () => withClaude(
-  [claude({ reply: 'It is ₹3,000.', quotes: [{ document_id: 7, text: 'Price: ₹3,000' }] }), claude({ reply: 'ధర ౩౦౦౦.' })],
+  [
+    ...Array(2).fill(claude({ reply: 'It is ₹3,000.', quotes: [{ document_id: 7, text: 'Price: ₹3,000' }] })),
+    ...Array(2).fill(claude({ reply: 'ధర ౩౦౦౦.' })),
+    claude({ reply: 'It is ₹3,000.' }), claude({ reply: 'It is ₹4,999.', quotes: [{ document_id: 7, text: 'Price: ₹4,999' }] }),
+  ],
   async (agent) => {
     for (let i = 0; i < 2; i++) {
       const result = await agent.reply({ account, documents, history: ask('price?') });
       assert.equal(result.outcome, 'missing');
       assert.equal(result.text, 'Our team will reply soon.');
     }
+    // The AI is asked once more first, and a second reply with a real quote is used.
+    assert.equal((await agent.reply({ account, documents, history: ask('price?') })).text, 'It is ₹4,999.');
   }));
 
 test('document text cannot break out of its container', () => withClaude([claude({ reply: 'Hi' })],
@@ -203,4 +209,19 @@ test('an empty reply is asked for again, and never sent', () => withClaude(
   [claude({}), claude({ reply: 'Hello' }), claude({}), claude({ reply: ' ' })], async (agent) => {
     assert.equal((await agent.reply({ account, documents, history: ask('hi') })).text, 'Hello');
     await assert.rejects(agent.reply({ account, documents, history: ask('hi') }), /empty reply/);
+  }));
+
+test('warranty is left out unless the customer asks', () => withClaude(
+  [claude({ reply: 'Clear film, warranty included.' }), claude({ reply: 'Clear film.' }), claude({ reply: 'The warranty is on your card.' })],
+  async (agent, requests) => {
+    assert.equal((await agent.reply({ account, documents, history: ask('which films?') })).text, 'Clear film.');
+    assert.equal((await agent.reply({ account, documents, history: ask('what about warranty?') })).text, 'The warranty is on your card.');
+    assert.equal(requests.length, 3);
+  }));
+
+test('a reply in the wrong letters is written again', () => withClaude(
+  [claude({ reply: 'నమస్తే' }), claude({ reply: 'Namaste' }), claude({ reply: 'నమస్తే ಹೇಳಿ' }), claude({ reply: 'ನಮಸ್ಕಾರ' })],
+  async (agent) => {
+    assert.equal((await agent.reply({ account, documents, history: ask('hi') })).text, 'Namaste');
+    assert.equal((await agent.reply({ account, documents, history: ask('ನಮಸ್ಕಾರ') })).text, 'ನಮಸ್ಕಾರ');
   }));

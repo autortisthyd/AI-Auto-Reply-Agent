@@ -38,6 +38,25 @@ function webLink(value, label) {
   return link;
 }
 
+const escapeHtml = (text) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const callPage = ({ name, phone, whatsapp }) => `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Call ${escapeHtml(name)}</title>
+  <link rel="stylesheet" href="/legal.css">
+</head>
+<body class="call">
+  <main>
+    <h1>${escapeHtml(name)}</h1>
+    <a class="big" href="tel:${escapeHtml(phone)}">Call ${escapeHtml(phone)}</a>
+    ${whatsapp ? `<a class="big quiet" href="https://wa.me/${escapeHtml(whatsapp.slice(1))}">Chat on WhatsApp</a>` : ''}
+  </main>
+</body>
+</html>`;
+
 export function createApp({ store, ai, agent, meta, worker, config, readPage = readWebPage, log = console }) {
   const app = express();
   app.disable('x-powered-by');
@@ -96,6 +115,13 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
       }
     });
     res.sendStatus(200);
+  });
+
+  // Opened by the Call button on Instagram, which cannot start a call by itself.
+  app.get('/call/:id', async (req, res) => {
+    const account = await store.getAccount(Number(req.params.id));
+    if (!account?.phone) return res.status(404).type('text').send('This number is not available.');
+    res.type('html').send(callPage(account));
   });
 
   // Portal
@@ -370,6 +396,16 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
   account.get('/conversations/:id', async (req, res) => {
     const conversation = await findConversation(req);
     res.json({ ...conversation, messages: await store.messages(conversation.id) });
+  });
+  // What was said on each day. The browser sends its time zone, so a day starts at the viewer's midnight.
+  const offsetOf = (req) => {
+    const offset = Number(req.query.offset ?? 0);
+    return Number.isInteger(offset) && Math.abs(offset) <= 900 ? offset : fail(400, 'Unknown time zone.');
+  };
+  account.get('/history', async (req, res) => res.json(await store.listDays(req.account.id, offsetOf(req))));
+  account.get('/history/:day', async (req, res) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(req.params.day)) fail(400, 'Unknown day.');
+    res.json(await store.dayMessages(req.account.id, req.params.day, offsetOf(req)));
   });
   account.post('/conversations/:id/mode', async (req, res) => {
     const conversation = await findConversation(req);

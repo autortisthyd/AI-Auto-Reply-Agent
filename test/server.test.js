@@ -227,6 +227,29 @@ test('contact details are checked and tidied', async () => {
   assert.equal((await save({ map_url: 'https://maps.app.goo.gl/x' })).status, 200);
 });
 
+test('each password opens its own business, with only its own daily history', async () => {
+  const add = (name) => api('POST', '/accounts', { name, password: `${name}-long-password` });
+  const [{ data: one }, { data: two }] = [await add('One'), await add('Two')];
+  // 11:30 pm on 1 January and 12:30 am on 2 January in India.
+  const say = (account, customer, text, at) => store.addCustomerMessage(store.openConversation(account.id, 'facebook', customer), { mid: text, text, at, dueAt: at });
+  say(one, 'A', 'late', Date.UTC(2026, 0, 1, 18, 0));
+  say(one, 'A', 'early', Date.UTC(2026, 0, 1, 19, 0));
+  say(two, 'B', 'other', Date.UTC(2026, 0, 1, 18, 0));
+  const owner = cookie;
+  try {
+    for (const [account, texts] of [[one, ['late']], [two, ['other']]]) {
+      cookie = (await api('POST', '/login', { password: `${account.name}-long-password` })).cookie.split(';')[0];
+      const { data } = await api('GET', '/overview');
+      assert.deepEqual([data.owner, data.accounts.map((a) => a.id)], [false, [account.id]]);
+      const { data: messages } = await api('GET', `/accounts/${account.id}/history/2026-01-01?offset=330`);
+      assert.deepEqual(messages.map((m) => m.text), texts);
+      assert.equal((await api('GET', `/accounts/${account === one ? two.id : one.id}/history`)).status, 404);
+    }
+  } finally { cookie = owner; }
+  const { data: days } = await api('GET', `/accounts/${one.id}/history?offset=330`);
+  assert.deepEqual(days.map((d) => [d.day, d.customers, d.received, d.assistant]), [['2026-01-02', 1, 1, 0], ['2026-01-01', 1, 1, 0]]);
+});
+
 test('repeated wrong passwords are blocked', async () => {
   let status;
   for (let i = 0; i < 11; i++) ({ status } = await api('POST', '/login', { password: 'wrong' }));
@@ -239,4 +262,14 @@ test('the privacy, terms and data deletion pages open without a login', async ()
     const text = await response.text();
     assert.deepEqual([response.status, /Auto-R-tist/.test(text), /<script/.test(text)], [200, true, false], page);
   }
+});
+
+test('the call page shows the saved number and nothing the name could inject', async () => {
+  const account = store.createAccount('<b>Shop</b>');
+  assert.equal((await fetch(`${base}/call/${account.id}`)).status, 404);
+  store.updateAccount(account.id, { ...account, phone: '+919912299883', whatsapp: '+919912299883' });
+  const text = await (await fetch(`${base}/call/${account.id}`)).text();
+  assert.match(text, /href="tel:\+919912299883"/);
+  assert.match(text, /wa\.me\/919912299883/);
+  assert.doesNotMatch(text, /<b>/);
 });

@@ -29,17 +29,18 @@ export const words = (text) => text.toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) 
 
 // Words customers use, in English, Telugu and Hindi, and what they mean in a business document.
 const MEANINGS = [
-  ['where address adress location loc directions route ekkada ekada kahan kaha kidhar ఎక్కడ అడ్రస్ లొకేషన్ कहाँ कहां पता लोकेशन', 'address location directions map studio shop'],
-  ['price prices cost rate charge charges amount entha enta dhara kitna kitne kitni ధర రేటు ఎంత कितना कितने कीमत दाम रेट', 'price cost quote'],
+  ['where address adress location loc directions route ekkada ekada kahan kaha kidhar ఎక్కడ అడ్రస్ లొకేషన్ elli ellide ಎಲ್ಲಿ ಎಲ್ಲಿದೆ ವಿಳಾಸ ಲೊಕೇಶನ್ कहाँ कहां पता लोकेशन', 'address location directions map studio shop'],
+  ['price prices cost rate charge charges amount entha enta dhara kitna kitne kitni ధర రేటు ఎంత eshtu ಎಷ್ಟು ಬೆಲೆ ದರ ರೇಟ್ कितना कितने कीमत दाम रेट', 'price cost quote'],
   ['open opening close closed timing timings hours sunday eppudu kab aadivaram ravivar టైమింగ్స్ ఎప్పుడు कब टाइमिंग', 'opening hours monday saturday'],
-  ['number phone mobile call contact whatsapp నంబర్ ఫోన్ వాట్సాప్ नंबर फोन व्हाट्सएप', 'phone whatsapp call contact'],
-  ['warranty warrenty waranty guarantee guaranty వారంటీ గ్యారంటీ वारंटी गारंटी', 'warranty years'],
+  ['number phone mobile call contact whatsapp నంబర్ ఫోన్ వాట్సాప్ ನಂಬರ್ ಫೋನ್ ವಾಟ್ಸಾಪ್ नंबर फोन व्हाट्सएप', 'phone whatsapp call contact'],
+  ['warranty warrenty waranty guarantee guaranty వారంటీ గ్యారంటీ ವಾರಂಟಿ ಗ್ಯಾರಂಟಿ वारंटी गारंटी', 'warranty years'],
   ['book booking appointment slot బుకింగ్ बुकिंग', 'booking appointment visit'],
-  ['bike bikes scooty scooter motorcycle బైక్ बाइक', 'bike motorcycle scooter'],
-  ['car cars కారు కార్ कार गाड़ी', 'car'],
+  ['bike bikes scooty scooter motorcycle బైక్ ಬೈಕ್ बाइक', 'bike motorcycle scooter'],
+  ['car cars కారు కార్ ಕಾರು ಕಾರ್ कार गाड़ी', 'car'],
+  ['sunfilm sunfilms tint tints tinting సన్‌ఫిల్మ్ సన్ఫిల్మ్ सनफिल्म', 'sun film window'],
   ['సిరామిక్ సెరామిక్ सिरेमिक सिरामिक', 'ceramic'],
   ['కోటింగ్ कोटिंग', 'coating'],
-  ['పీపీఎఫ్ पीपीएफ', 'ppf paint protection film'],
+  ['పీపీఎఫ్ पीपीएफ ಪಿಪಿಎಫ್', 'ppf paint protection film'],
 ].map(([said, meant]) => [new Set(said.split(' ')), meant.split(' ')]);
 const SMALL_TALK = new Set(('hi hii hello hey hai namaste namaskaram good morning afternoon evening thanks thank you tq ok okay yes no sir madam bro anna ' +
   'హాయ్ హలో నమస్తే ధన్యవాదాలు हाय हेलो नमस्ते धन्यवाद').split(' '));

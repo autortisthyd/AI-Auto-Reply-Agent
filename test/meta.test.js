@@ -76,7 +76,7 @@ test('marks which failures are safe to retry', async () => {
   await assert.rejects(send(async () => { throw new Error('reset'); }), { retry: false, uncertain: true });
 });
 
-test('builds button messages, without a call button on Instagram', async () => {
+test('builds button messages, and leaves out the call button on Instagram when there is no page for it', async () => {
   const bodies = [];
   const meta = createMeta({ fetch: async (url, o) => { bodies.push(JSON.parse(o.body)); return new Response('{"message_id":"1"}'); } });
   const buttons = [{ title: 'Chat', url: 'https://wa.me/91' }, { title: 'Call us', phone: '+91' }];
@@ -101,4 +101,18 @@ test('connects an Instagram account through unified login', async () => {
   await assert.rejects(meta.connect('instagram', 't'), /does not open an Instagram account/);
   accounts = [{ id: '1' }, { id: '2' }];
   await assert.rejects(meta.connect('instagram', 't'), /more than one Instagram account/);
+});
+
+test('on Instagram the call button opens a page that can call', async () => {
+  let sent;
+  const meta = createMeta({ baseUrl: 'https://portal.test', fetch: async (url, o) => { sent = JSON.parse(o.body); return new Response('{"message_id":"1"}'); } });
+  await meta.sendText({ platform: 'instagram', external_id: '1', token: 't', account_id: 7 }, 'c', 'Hi', [{ title: 'Call us', phone: '+91' }]);
+  assert.deepEqual(sent.message.attachment.payload.buttons, [{ type: 'web_url', url: 'https://portal.test/call/7', title: 'Call us' }]);
+});
+
+test('a long list is cut between lines, with nothing lost', () => {
+  const list = Array.from({ length: 40 }, (_, i) => `Film ${i}: clear gloss, 5 years warranty`).join('\n');
+  const pieces = splitMessage('instagram', list);
+  assert.ok(pieces.length > 1 && pieces.every((p) => Buffer.byteLength(p) <= 1000 && /^Film \d+:/.test(p) && p.endsWith('warranty')));
+  assert.equal(pieces.join('\n'), list);
 });

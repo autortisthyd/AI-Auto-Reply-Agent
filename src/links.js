@@ -15,7 +15,8 @@ export function chooseButtons(account, picked, reply) {
   const links = contactLinks(account);
   const names = new Set(picked);
   const numbers = digits(reply);
-  if (/whats\s?app|వాట్సాప్|व्हाट्सएप/i.test(reply) || (account.whatsapp && numbers.includes(digits(account.whatsapp).slice(-10)))) names.add('whatsapp');
-  if (account.phone && numbers.includes(digits(account.phone).slice(-10))) names.add('call');
+  // Whoever is given a number can either call or message.
+  if ([account.whatsapp, account.phone].some((n) => n && numbers.includes(digits(n).slice(-10)))) names.add('whatsapp').add('call');
+  if (/whats\s?app|వాట్సాప్|ವಾಟ್ಸಾಪ್|व्हाट्सएप/i.test(reply)) names.add('whatsapp');
   return ['map', 'whatsapp', 'call', 'website'].filter((n) => names.has(n) && links[n]).slice(0, 3).map((n) => links[n]);
 }

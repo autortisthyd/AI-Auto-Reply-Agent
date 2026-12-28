@@ -172,7 +172,7 @@ test('the echo of a message with buttons does not take over the chat', async () 
   assert.equal(s.current().mode, 'ai');
 });
 
-test('after a person replies, the assistant waits 30 minutes and then answers what is still open', async () => {
+test('after a person replies, the assistant waits and then answers what is still open', async () => {
   const s = scene();
   s.say('m1', 'hi');
   await s.worker.tick();
@@ -181,7 +181,7 @@ test('after a person replies, the assistant waits 30 minutes and then answers wh
   s.say('m2', 'price?');
   await s.worker.tick();
   assert.equal(s.sent.length, 1);
-  s.clock.now += 31 * 60_000;
+  s.clock.now += 4 * 60_000;
   await s.worker.tick();
   assert.equal(s.sent.length, 2);
   s.store.setMode(s.account.id, s.chat.id, 'human');
