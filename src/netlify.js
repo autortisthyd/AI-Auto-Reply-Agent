@@ -18,11 +18,16 @@ export function settingsProblem(env) {
   return null;
 }
 
+// Netlify's key to the storage runs out while a copy keeps running, so every use picks up the current one.
+const storage = new Proxy({}, {
+  get: (_, name) => (...args) => getStore({ name: 'reply-desk', consistency: 'strong' })[name](...args),
+});
+
 let started;
 // One portal per running copy of the function. Netlify may run several copies at once.
 function start(env = process.env) {
   started ??= (async () => {
-    const store = createCloudStore({ blobs: getStore({ name: 'reply-desk', consistency: 'strong' }), encryptionKey: env.ENCRYPTION_KEY });
+    const store = createCloudStore({ blobs: storage, encryptionKey: env.ENCRYPTION_KEY });
     const ai = createAi({ store, env });
     const baseUrl = (env.BASE_URL || env.URL || 'http://localhost').replace(/\/+$/, '');
     const meta = createMeta({ version: env.META_API_VERSION || 'v27.0', baseUrl });

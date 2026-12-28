@@ -430,7 +430,8 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
   app.use((error, req, res, next) => {
     if (res.headersSent) return next(error);
     if (error.type === 'entity.too.large') return res.status(413).json({ error: 'That is too large to send.' });
-    const status = error.status >= 400 && error.status < 600 ? error.status : 500;
+    // Storage errors carry a status of their own, which says nothing about the visitor.
+    const status = !/^Blobs/.test(error.name) && error.status >= 400 && error.status < 600 ? error.status : 500;
     if (status === 500) log.error(error);
     res.status(status).json({ error: status === 500 ? 'Something went wrong. Please try again.' : error.message });
   });

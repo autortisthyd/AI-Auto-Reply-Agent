@@ -151,3 +151,23 @@ test('the portal works end to end the way Netlify runs it', async () => {
   for (let i = 0; i < 10; i++) await call('POST', '/api/login', { password: 'wrong' });
   assert.equal((await call('POST', '/api/login', { password: 'a-long-test-password' })).status, 429);
 });
+
+// Netlify gives each request a key to its storage that stops working after a while, but keeps the same copy running.
+test('a running copy keeps working when Netlify changes its storage key', async () => {
+  const health = () => handleRequest(new Request('https://desk.example/call/999'), {});
+  assert.equal((await health()).status, 404);
+  const before = process.env.NETLIFY_BLOBS_CONTEXT;
+  const renewed = new BlobsServer({ directory, token: 'new-key', logger() {} });
+  const { port } = await renewed.start();
+  const url = `http://localhost:${port}`;
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    process.env.NETLIFY_BLOBS_CONTEXT = Buffer.from(JSON.stringify({ edgeURL: url, uncachedEdgeURL: url, siteID: 'site', token: 'expired' })).toString('base64');
+    assert.equal((await health()).status, 500, 'a storage problem must not look like a logged-out visitor');
+    process.env.NETLIFY_BLOBS_CONTEXT = Buffer.from(JSON.stringify({ edgeURL: url, uncachedEdgeURL: url, siteID: 'site', token: 'new-key' })).toString('base64');
+    assert.equal((await health()).status, 404);
+  } finally {
+    process.env.NETLIFY_BLOBS_CONTEXT = before;
+    await renewed.stop();
+  }
+});
