@@ -66,16 +66,22 @@ CREATE TABLE IF NOT EXISTS secrets (
   name TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS login_failures (
+  ip TEXT NOT NULL,
+  at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
   expires_at INTEGER NOT NULL
 );
 `;
 
-export function openDb(file) {
+export function openDb(file, journal = 'WAL') {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
-  db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+  db.exec(`PRAGMA foreign_keys = ON; PRAGMA journal_mode = ${journal}; PRAGMA busy_timeout = 5000;`);
+  // Without a disk of its own, the file is only a working copy, so there is no need to wait for the disk.
+  if (journal !== 'WAL') db.exec('PRAGMA synchronous = OFF');
   db.exec(SCHEMA);
   // Columns added after the first version, so existing data is kept.
   for (const [table, column, type] of [

@@ -136,8 +136,8 @@ export function createAi({ store, env = {}, services = SERVICES }) {
   const modelFor = (service) => models[service] || services[service].model;
   let cached = {};
 
-  function current() {
-    const saved = store.getSecret('ai');
+  async function current() {
+    const saved = await store.getSecret('ai');
     if (saved) return JSON.parse(saved);
     if (env.GEMINI_API_KEY) return { service: 'gemini', key: env.GEMINI_API_KEY };
     if (env.ANTHROPIC_API_KEY) return { service: 'claude', key: env.ANTHROPIC_API_KEY };
@@ -145,12 +145,12 @@ export function createAi({ store, env = {}, services = SERVICES }) {
   }
 
   return {
-    status() {
-      const now = current();
+    async status() {
+      const now = await current();
       return now && { service: now.service, label: services[now.service].label, model: modelFor(now.service) };
     },
     async ask(...args) {
-      const now = current();
+      const now = await current();
       if (!now) throw new AiError('No AI key has been added.', 'key');
       if (cached.key !== now.key || cached.service !== now.service) {
         cached = { ...now, ask: services[now.service].create({ key: now.key, model: modelFor(now.service) }) };
@@ -162,7 +162,7 @@ export function createAi({ store, env = {}, services = SERVICES }) {
       if (!Object.hasOwn(services, service)) throw Object.assign(new Error('Choose Gemini or Claude.'), { status: 400 });
       const ask = services[service].create({ key, model: modelFor(service) });
       await ask(z.object({ ok: z.boolean() }), [{ text: 'Set ok to true.' }], [{ role: 'user', content: 'Hello' }]);
-      store.setSecret('ai', JSON.stringify({ service, key }));
+      await store.setSecret('ai', JSON.stringify({ service, key }));
     },
   };
 }

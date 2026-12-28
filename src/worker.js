@@ -24,10 +24,16 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
 
   // Sends every piece of a message. Throws on the first failure.
   async function deliver(connection, conversation, messageId, text, buttons = []) {
+    const mids = [];
     let sent = 0;
+    const finish = (status, problem) => store.run((s) => {
+      for (const mid of mids) s.recordMid(conversation.id, mid);
+      s.finishMessage(messageId, conversation.id, status);
+      s.setConnectionError(connection.id, problem);
+    });
     const send = async (piece, withButtons) => {
       const mid = await sendPiece(connection, conversation.customer_id, piece, withButtons);
-      if (mid) store.recordMid(conversation.id, mid);
+      if (mid) mids.push(mid);
       sent++;
     };
     try {
@@ -42,53 +48,64 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
         const plain = [last, ...buttons.map((b) => `${b.title}: ${b.url ?? b.phone}`)].join('\n');
         for (const piece of splitMessage(conversation.platform, plain)) await send(piece);
       }
-      store.finishMessage(messageId, conversation.id, 'done');
-      store.setConnectionError(connection.id, null);
     } catch (error) {
-      store.finishMessage(messageId, conversation.id, 'failed');
-      store.setConnectionError(connection.id, error.message);
+      await finish('failed', error.message);
       if (sent) error.uncertain = true;
       throw error;
     }
+    await finish('done', null);
   }
+
+  // Everything needed to write a reply, or null when the assistant should not reply.
+  const prepare = (conversation) => store.run((s) => {
+    const { id } = conversation;
+    const stop = (reason) => { s.stopReplying(id, reason); return null; };
+    if (now() - conversation.last_customer_at > DAY) return stop('The 24-hour reply window has closed.');
+    if (s.aiRepliesSince(id, now() - 60 * MINUTE) >= MAX_REPLIES_PER_HOUR) {
+      return stop('Too many automatic replies in one hour. Please check this chat.');
+    }
+    const connection = s.getConnection(conversation.account_id, conversation.platform);
+    if (!connection) return stop('This page is no longer connected.');
+    const history = s.messages(id, 30).filter((m) => m.status !== 'failed');
+    while (history.length && history.at(-1).author !== 'customer') history.pop();
+    return { connection, history, seenMessageId: s.lastCustomerMessageId(id), account: s.getAccount(conversation.account_id) };
+  });
 
   async function answer(conversation) {
     const { id } = conversation;
-    if (now() - conversation.last_customer_at > DAY) {
-      return store.stopReplying(id, 'The 24-hour reply window has closed.');
-    }
-    if (store.aiRepliesSince(id, now() - 60 * MINUTE) >= MAX_REPLIES_PER_HOUR) {
-      return store.stopReplying(id, 'Too many automatic replies in one hour. Please check this chat.');
-    }
-    const connection = store.getConnection(conversation.account_id, conversation.platform);
-    if (!connection) return store.stopReplying(id, 'This page is no longer connected.');
+    const ready = await prepare(conversation);
+    if (!ready) return;
+    const { connection, history, seenMessageId, account } = ready;
 
-    meta.showTyping(connection, conversation.customer_id);
+    const extras = [meta.showTyping(connection, conversation.customer_id)];
     if (!conversation.customer_name) {
-      meta.customerName(connection, conversation.customer_id).then((name) => name && store.setCustomerName(id, name));
+      extras.push(meta.customerName(connection, conversation.customer_id).then((name) => name && store.setCustomerName(id, name)));
     }
-
-    const seenMessageId = store.lastCustomerMessageId(id);
-    const history = store.messages(id, 30).filter((m) => m.status !== 'failed');
-    while (history.length && history.at(-1).author !== 'customer') history.pop();
-    const result = await agent.reply({
-      account: store.getAccount(conversation.account_id),
-      documents: store.documentTexts(conversation.account_id),
-      history,
-      introduce: !conversation.introduced,
-    });
-
-    const messageId = store.claimAiReply(conversation, { text: result.text, sources: result.sources, buttons: result.buttons, seenMessageId });
-    if (messageId === null) return;
-    if (result.outcome === 'handover') store.setMode(conversation.account_id, id, 'human');
-    if (result.outcome !== 'answered') store.setFlag(id, result.reason || 'A customer needs a reply from your team.');
     try {
-      await deliver(connection, conversation, messageId, result.text, result.buttons);
-    } catch (error) {
-      log.error(`Conversation ${id}: ${error.message}`);
-      store.setFlag(id, error.uncertain
-        ? 'A reply may not have arrived. Please check this chat.'
-        : `A reply could not be sent. ${error.message}`);
+      const result = await agent.reply({
+        account,
+        documents: await store.documentTexts(conversation.account_id),
+        history,
+        introduce: !conversation.introduced,
+      });
+      const messageId = await store.run((s) => {
+        const claimed = s.claimAiReply(conversation, { text: result.text, sources: result.sources, buttons: result.buttons, seenMessageId });
+        if (claimed === null) return null;
+        if (result.outcome === 'handover') s.setMode(conversation.account_id, id, 'human');
+        if (result.outcome !== 'answered') s.setFlag(id, result.reason || 'A customer needs a reply from your team.');
+        return claimed;
+      });
+      if (messageId === null) return;
+      try {
+        await deliver(connection, conversation, messageId, result.text, result.buttons);
+      } catch (error) {
+        log.error(`Conversation ${id}: ${error.message}`);
+        await store.setFlag(id, error.uncertain
+          ? 'A reply may not have arrived. Please check this chat.'
+          : `A reply could not be sent. ${error.message}`);
+      }
+    } finally {
+      await Promise.allSettled(extras);
     }
   }
 
@@ -98,9 +115,9 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
     } catch (error) {
       log.error(`Conversation ${conversation.id}: ${error.message}`);
       if (conversation.attempts + 1 >= MAX_ATTEMPTS) {
-        store.stopReplying(conversation.id, 'The assistant could not write a reply. Please answer this customer.');
+        await store.stopReplying(conversation.id, 'The assistant could not write a reply. Please answer this customer.');
       } else {
-        store.retryLater(conversation.id, now() + (error.kind === 'limit' ? 30_000 : retryDelay * (conversation.attempts + 1)));
+        await store.retryLater(conversation.id, now() + (error.kind === 'limit' ? 30_000 : retryDelay * (conversation.attempts + 1)));
       }
     }
   }
@@ -108,27 +125,40 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
   return {
     // Handles everything due now. Different chats run side by side; one chat never overlaps itself.
     async tick() {
-      const due = store.dueConversations().filter((c) => !active.has(c.id)).slice(0, Math.max(0, 10 - active.size));
+      const room = 10 - active.size;
+      if (room <= 0) return;
+      const due = await store.takeDue(room, [...active]);
       due.forEach((c) => active.add(c.id));
       await Promise.all(due.map((c) => handle(c).finally(() => active.delete(c.id))));
     },
 
+    // For hosts that stop the program between requests: handles what is due now or very soon, then ends.
+    async drain(limit = 20_000) {
+      const end = now() + limit;
+      for (;;) {
+        const next = await store.nextDue();
+        if (next === null || next > end) return;
+        await new Promise((resolve) => setTimeout(resolve, Math.max(0, next - now())));
+        await this.tick();
+      }
+    },
+
     async sendHuman(conversation, text) {
-      const connection = store.getConnection(conversation.account_id, conversation.platform);
+      const connection = await store.getConnection(conversation.account_id, conversation.platform);
       if (!connection) throw Object.assign(new Error('This page is not connected.'), { status: 409 });
       if (now() - conversation.last_customer_at > DAY) {
         throw Object.assign(new Error('Meta only allows replies within 24 hours of the customer\'s last message.'), { status: 409 });
       }
-      await deliver(connection, conversation, store.addHumanReply(conversation, text), text);
+      await deliver(connection, conversation, await store.addHumanReply(conversation, text), text);
     },
 
     async refreshTokens() {
-      for (const c of store.allConnections()) {
+      for (const c of await store.allConnections()) {
         if (c.platform !== 'instagram' || now() - c.token_updated_at < 7 * DAY) continue;
         try {
-          store.updateToken(c.id, await meta.refreshInstagramToken(c.token));
+          await store.updateToken(c.id, await meta.refreshInstagramToken(c.token));
         } catch (error) {
-          store.setConnectionError(c.id, error.message);
+          await store.setConnectionError(c.id, error.message);
         }
       }
     },

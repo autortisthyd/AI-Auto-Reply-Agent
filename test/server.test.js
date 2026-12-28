@@ -35,10 +35,10 @@ before(async () => {
 after(() => { server.closeAllConnections(); server.close(); });
 
 async function api(method, path, body, headers = {}) {
-  const form = body instanceof FormData;
+  const file = body instanceof Blob;
   const response = await fetch(`${base}/api${path}`, {
-    method, body: form ? body : body && JSON.stringify(body),
-    headers: { cookie, 'x-requested-with': 'portal', ...(body && !form && { 'content-type': 'application/json' }), ...headers },
+    method, body: file ? body : body && JSON.stringify(body),
+    headers: { cookie, 'x-requested-with': 'portal', ...(body && { 'content-type': file ? 'application/octet-stream' : 'application/json' }), ...headers },
   });
   return { status: response.status, data: await response.json(), cookie: response.headers.get('set-cookie') };
 }
@@ -64,16 +64,19 @@ test('the portal needs a login', async () => {
 
 test('documents can be uploaded, typed, viewed and deleted', async () => {
   const { data: account } = await api('POST', '/accounts', { name: 'Docs' });
-  const form = new FormData();
-  form.append('file', new Blob(['Fan costs 10']), 'ధరలు.txt');
-  const upload = await api('POST', `/accounts/${account.id}/documents/file`, form);
+  const send = (name, text, part, parts, upload = 'upload-0001') => api('POST',
+    `/accounts/${account.id}/documents/file?${new URLSearchParams({ upload, name, part, parts })}`, new Blob([text]));
+  assert.equal((await send('ధరలు.txt', 'Fan costs ', 0, 2)).status, 200);
+  const upload = await send('ధరలు.txt', '10', 1, 2);
   assert.deepEqual([upload.status, upload.data.name], [201, 'ధరలు.txt']);
   assert.equal((await api('POST', `/accounts/${account.id}/documents/text`, { name: 'Hours', text: '9 to 5' })).status, 201);
-  const bad = new FormData();
-  bad.append('file', new Blob(['x']), 'a.exe');
-  assert.equal((await api('POST', `/accounts/${account.id}/documents/file`, bad)).status, 400);
+  assert.equal((await send('a.exe', 'x', 0, 1)).status, 400);
+  assert.equal((await send('a.txt', 'x', 1, 2, 'upload-0002')).status, 400, 'a missing part is noticed');
+  assert.equal((await send('a.txt', 'x', 0, 6)).status, 413);
+  assert.equal((await send('a.txt', 'x', 0, 1, '../../x')).status, 400);
   const { data: list } = await api('GET', `/accounts/${account.id}/documents`);
   assert.equal(list.length, 2);
+  assert.equal((await api('GET', `/accounts/${account.id}/documents/${upload.data.id}`)).data.text, 'Fan costs 10');
   assert.equal((await api('GET', `/accounts/${account.id}/documents/${list[0].id}`)).status, 200);
   assert.equal((await api('DELETE', `/accounts/${account.id}/documents/${list[0].id}`)).status, 200);
 });
@@ -119,6 +122,16 @@ test('webhook verification, connecting a page and test chat', async () => {
   const chat = await api('POST', `/accounts/${account.id}/test-chat`, { history: [{ author: 'customer', text: 'hi' }] });
   assert.equal(chat.data.text, 'Gamma: ');
   assert.equal((await api('POST', `/accounts/${account.id}/test-chat`, { history: [] })).status, 400);
+});
+
+test('Meta app secrets typed in the portal are used and never shown', async () => {
+  const typed = 'ab12'.repeat(8);
+  assert.equal((await api('PUT', '/meta-secrets', { metaAppSecret: 'not a secret' })).status, 400);
+  assert.equal((await webhook({ object: 'page', entry: [] }, typed)).status, 403);
+  assert.equal((await api('PUT', '/meta-secrets', { metaAppSecret: typed })).status, 200);
+  assert.equal((await webhook({ object: 'page', entry: [] }, typed)).status, 200);
+  assert.equal((await webhook({ object: 'instagram', entry: [] }, 'ig')).status, 200);
+  assert.ok(!JSON.stringify((await api('GET', '/webhook-details')).data).includes(typed));
 });
 
 test('contact details are checked and tidied', async () => {

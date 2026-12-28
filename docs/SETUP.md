@@ -4,13 +4,31 @@ Enter keys and tokens only in the setup command and the portal. Never paste them
 
 ## 1. Try it on your computer
 
-1. In the project folder run `npm install`, then `npm run setup`. Choose a portal password and press Enter to skip the Meta secrets for now.
+1. In the project folder run `npm install`, then `npm run setup`. Choose a portal password and press Enter to skip the Meta secrets.
 2. Get an AI key: free from [Google AI Studio](https://aistudio.google.com/apikey), or paid from the [Claude Console](https://platform.claude.com).
 3. Run `npm start` and open http://localhost:3000.
 4. Add your business. In **Settings**, choose **Add key** and paste the AI key.
 5. Upload the business's documents and ask questions in **Test chat**. Try prices, warranty, a product you do not sell, and a complaint.
 
-## 2. Put it on a server
+## 2. Put it online
+
+Choose one of the two.
+
+### Netlify
+
+`netlify.toml` holds all the build settings, so leave the build boxes in Netlify empty.
+
+1. In Netlify, open the project, then **Project configuration > Environment variables**. Add:
+   - `PORTAL_PASSWORD`: your portal password, at least 12 characters.
+   - `ENCRYPTION_KEY`: 64 random characters (0-9 and a-f). `npm run netlify-settings` writes one to `NETLIFY-SETTINGS.txt`. Keep a private copy: without it, saved keys and tokens cannot be read.
+2. Connect the GitHub repository. Every push to `main` puts the new version online.
+3. Open the address, log in, and add your business, documents and AI key there. Nothing is copied from your computer.
+
+How it works there: Netlify runs the portal only when a request arrives. The database is one file in Netlify Blobs, and document texts are separate files. A small job runs every ten minutes to finish replies that were cut off, renew Instagram tokens and keep one database copy for each of the last seven days.
+
+Each update uses Netlify credits. If a free account runs out of credits, Netlify pauses the project and customers get no replies.
+
+### Your own server
 
 You need a small Ubuntu VPS and a domain or subdomain pointing to it, for example `agent.yourdomain.com`.
 
@@ -30,7 +48,7 @@ After changing settings with `npm run setup`, run `sudo systemctl restart reply-
 One Meta app serves every business in the portal. Meta moves its menus around, so names may differ slightly.
 
 1. At [developers.facebook.com](https://developers.facebook.com/apps), create a **Business** app and add **Messenger** and **Instagram** (API setup with Instagram login).
-2. Copy the app secret from **App settings > Basic**, and the Instagram app secret from the Instagram setup page. Enter both with `npm run setup` on the server, then restart.
+2. Copy the app secret from **App settings > Basic**, and the Instagram app secret from the Instagram setup page. In the portal, open **Settings > Add app secrets** and paste both.
 3. In the portal, open **Settings > Webhook details**. Enter that callback URL and verify token in the webhook section of both Messenger and Instagram.
 4. Subscribe Messenger to `messages` and `message_echoes`, and Instagram to `messages`.
 

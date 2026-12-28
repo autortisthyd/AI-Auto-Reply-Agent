@@ -31,7 +31,7 @@ const worker = createWorker({ store, agent, meta });
 
 worker.start();
 // Only the HTTPS proxy on the same machine should reach the app directly.
-createApp({ store, ai, agent, meta, worker, config }).listen(port, env.HOST || '127.0.0.1', () => {
+createApp({ store, ai, agent, meta, worker, config }).listen(port, env.HOST || '127.0.0.1', async () => {
   console.log(`Portal running at ${config.baseUrl}`);
-  if (!ai.status()) console.warn('No AI key yet. Add one in the portal under Settings.');
+  if (!await ai.status()) console.warn('No AI key yet. Add one in the portal under Settings.');
 });

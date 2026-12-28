@@ -1,5 +1,4 @@
 import express from 'express';
-import multer from 'multer';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractText } from './documents.js';
@@ -11,6 +10,8 @@ const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'pu
 const SESSION_LENGTH = 7 * 24 * 60 * 60_000;
 const LOGIN_WINDOW = 15 * 60_000;
 const MAX_LOGIN_FAILURES = 10;
+const PART_SIZE = 4 * 1024 * 1024;
+const MAX_PARTS = 5;
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
@@ -49,6 +50,13 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
 
   app.get('/health', (req, res) => res.json({ ok: true }));
 
+  // Meta's app secrets are typed in the portal. Ones set on the server work too.
+  const metaSecrets = async () => ({
+    metaAppSecret: config.metaAppSecret,
+    instagramAppSecret: config.instagramAppSecret,
+    ...JSON.parse(await store.getSecret('meta') ?? '{}'),
+  });
+
   // Meta webhook
   app.get('/webhooks/meta', (req, res) => {
     if (req.query['hub.mode'] === 'subscribe' && req.query['hub.verify_token'] === config.verifyToken) {
@@ -57,9 +65,9 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
     res.sendStatus(403);
   });
 
-  app.post('/webhooks/meta', express.raw({ type: '*/*', limit: '2mb' }), (req, res) => {
+  app.post('/webhooks/meta', express.raw({ type: '*/*', limit: '2mb' }), async (req, res) => {
     if (!Buffer.isBuffer(req.body)
-      || !validSignature(req.body, req.get('x-hub-signature-256'), [config.metaAppSecret, config.instagramAppSecret])) {
+      || !validSignature(req.body, req.get('x-hub-signature-256'), Object.values(await metaSecrets()).filter(Boolean))) {
       return res.sendStatus(403);
     }
     let events;
@@ -69,16 +77,18 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
       return res.sendStatus(400);
     }
     // Messages are saved before we confirm, so Meta sends them again if saving fails.
-    for (const event of events) {
-      const connection = store.findConnection(event.platform, event.pageId);
-      if (!connection) continue;
-      const conversation = store.openConversation(connection.account_id, event.platform, event.customerId);
-      if (event.echo) store.addEcho(conversation, event);
-      else {
-        const { enabled } = store.getAccount(connection.account_id);
-        store.addCustomerMessage(conversation, { ...event, dueAt: enabled ? Date.now() + REPLY_DELAY : null });
+    if (events.length) await store.run((s) => {
+      for (const event of events) {
+        const connection = s.findConnection(event.platform, event.pageId);
+        if (!connection) continue;
+        const conversation = s.openConversation(connection.account_id, event.platform, event.customerId);
+        if (event.echo) s.addEcho(conversation, event);
+        else {
+          const { enabled } = s.getAccount(connection.account_id);
+          s.addCustomerMessage(conversation, { ...event, dueAt: enabled ? Date.now() + REPLY_DELAY : null });
+        }
       }
-    }
+    });
     res.sendStatus(200);
   });
 
@@ -99,43 +109,59 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
     const match = /(?:^|;\s*)session=([a-f0-9]{64})/.exec(req.get('cookie') ?? '');
     return match && sha256(match[1]);
   };
-  const failures = new Map();
 
-  api.post('/login', (req, res) => {
-    const recent = (failures.get(req.ip) ?? []).filter((t) => t > Date.now() - LOGIN_WINDOW);
-    if (recent.length >= MAX_LOGIN_FAILURES) fail(429, 'Too many attempts. Try again in 15 minutes.');
+  api.post('/login', async (req, res) => {
+    const since = Date.now() - LOGIN_WINDOW;
+    if (await store.loginFailures(req.ip, since) >= MAX_LOGIN_FAILURES) fail(429, 'Too many attempts. Try again in 15 minutes.');
     const { password } = req.body ?? {};
     if (typeof password !== 'string' || !verifyPassword(password, config.passwordHash)) {
-      if (failures.size > 10_000) failures.clear();
-      failures.set(req.ip, [...recent, Date.now()]);
+      await store.addLoginFailure(req.ip, since);
       fail(401, 'Wrong password.');
     }
-    failures.delete(req.ip);
     const token = randomToken();
-    store.addSession(sha256(token), Date.now() + SESSION_LENGTH);
+    await store.run((s) => {
+      s.clearLoginFailures(req.ip);
+      s.addSession(sha256(token), Date.now() + SESSION_LENGTH);
+    });
     res.cookie('session', token, { ...cookie, maxAge: SESSION_LENGTH }).json({ ok: true });
   });
 
-  api.use((req, res, next) => {
+  api.use(async (req, res, next) => {
     const hash = sessionHash(req);
-    if (!hash || !store.hasSession(hash)) fail(401, 'Please log in.');
+    if (!hash || !await store.hasSession(hash)) fail(401, 'Please log in.');
     req.sessionHash = hash;
     next();
   });
 
-  api.post('/logout', (req, res) => {
-    store.deleteSession(req.sessionHash);
+  api.post('/logout', async (req, res) => {
+    await store.deleteSession(req.sessionHash);
     res.clearCookie('session', cookie).json({ ok: true });
   });
 
-  api.get('/webhook-details', (req, res) => res.json({
-    callbackUrl: `${config.baseUrl}/webhooks/meta`,
-    verifyToken: config.verifyToken,
-    metaSecretSet: Boolean(config.metaAppSecret || config.instagramAppSecret),
-  }));
+  api.get('/webhook-details', async (req, res) => {
+    const saved = await metaSecrets();
+    res.json({
+      callbackUrl: `${config.baseUrl}/webhooks/meta`,
+      verifyToken: config.verifyToken,
+      metaSecretSet: Boolean(saved.metaAppSecret),
+      instagramSecretSet: Boolean(saved.instagramAppSecret),
+    });
+  });
+  // Like the AI key, these are never sent back to the browser. An empty box keeps the saved one.
+  api.put('/meta-secrets', async (req, res) => {
+    const typed = {};
+    for (const name of ['metaAppSecret', 'instagramAppSecret']) {
+      const value = String(req.body?.[name] ?? '').trim();
+      if (value && !/^[0-9a-f]{16,128}$/i.test(value)) fail(400, 'An app secret has only numbers and the letters a to f. Copy it again.');
+      if (value) typed[name] = value;
+    }
+    if (!Object.keys(typed).length) fail(400, 'Paste at least one app secret.');
+    await store.run((s) => s.setSecret('meta', JSON.stringify({ ...JSON.parse(s.getSecret('meta') ?? '{}'), ...typed })));
+    res.json({ ok: true });
+  });
 
   // The key itself is never sent back to the browser.
-  api.get('/ai', (req, res) => res.json(ai.status() ?? {}));
+  api.get('/ai', async (req, res) => res.json(await ai.status() ?? {}));
   api.put('/ai', async (req, res) => {
     const key = requireText(req.body?.key, 'Key', 500);
     try {
@@ -148,26 +174,26 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
         : error.kind === 'limit' ? 'The key works, but its limit is used up right now. Try again later.'
           : `The key could not be checked. ${error.message}`);
     }
-    res.json(ai.status());
+    res.json(await ai.status());
   });
 
-  api.get('/accounts', (req, res) => res.json(store.listAccounts()));
-  api.post('/accounts', (req, res) => {
-    res.status(201).json(store.createAccount(requireText(req.body?.name, 'Business name', 100)));
+  api.get('/accounts', async (req, res) => res.json(await store.listAccounts()));
+  api.post('/accounts', async (req, res) => {
+    res.status(201).json(await store.createAccount(requireText(req.body?.name, 'Business name', 100)));
   });
 
   const account = express.Router({ mergeParams: true });
-  api.use('/accounts/:accountId', (req, res, next) => {
-    req.account = store.getAccount(Number(req.params.accountId)) ?? fail(404, 'Account not found.');
+  api.use('/accounts/:accountId', async (req, res, next) => {
+    req.account = await store.getAccount(Number(req.params.accountId)) ?? fail(404, 'Account not found.');
     next();
   }, account);
 
-  account.get('/', (req, res) => res.json({ ...req.account, connections: store.listConnections(req.account.id) }));
-  account.put('/', (req, res) => {
+  account.get('/', async (req, res) => res.json({ ...req.account, connections: await store.listConnections(req.account.id) }));
+  account.put('/', async (req, res) => {
     const body = req.body ?? {};
     const instructions = typeof body.instructions === 'string' ? body.instructions.trim() : '';
     if (instructions.length > 4000) fail(400, 'Extra guidance is too long (maximum 4000 characters).');
-    res.json(store.updateAccount(req.account.id, {
+    res.json(await store.updateAccount(req.account.id, {
       name: requireText(body.name, 'Business name', 100),
       tone: requireText(body.tone, 'Tone', 200),
       instructions,
@@ -178,45 +204,58 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
       website: webLink(body.website, 'Website'),
     }));
   });
-  account.delete('/', (req, res) => {
-    store.deleteAccount(req.account.id);
+  account.delete('/', async (req, res) => {
+    await store.deleteAccount(req.account.id);
     res.json({ ok: true });
   });
 
   // Documents
-  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024, files: 1 } });
-  account.get('/documents', (req, res) => res.json(store.listDocuments(req.account.id)));
-  account.post('/documents/file', upload.single('file'), async (req, res) => {
-    if (!req.file) fail(400, 'Choose a file to upload.');
-    // Browsers send file names as UTF-8, which multer reads as latin1.
-    const name = Buffer.from(req.file.originalname, 'latin1').toString('utf8').slice(0, 200);
-    const text = await extractText(name, req.file.buffer);
-    if (!store.getAccount(req.account.id)) fail(404, 'Account not found.');
-    res.status(201).json({ name, size: text.length, ...store.saveDocument(req.account.id, name, text) });
+  account.get('/documents', async (req, res) => res.json(await store.listDocuments(req.account.id)));
+  // Files arrive in pieces, because some hosts only accept small requests. The last piece starts the reading.
+  account.post('/documents/file', express.raw({ type: '*/*', limit: PART_SIZE }), async (req, res) => {
+    const { upload } = req.query;
+    const name = requireText(req.query.name, 'File name', 1000).slice(-200);
+    const part = Number(req.query.part);
+    const total = Number(req.query.parts);
+    if (!/^[\w-]{10,64}$/.test(upload ?? '') || !(Number.isInteger(part) && Number.isInteger(total) && part >= 0 && part < total)) {
+      fail(400, 'The upload was not understood. Please try again.');
+    }
+    if (total > MAX_PARTS) fail(413, 'The file is larger than 20 MB.');
+    if (!Buffer.isBuffer(req.body) || !req.body.length) fail(400, `${name} is empty.`);
+    const key = (n) => `${req.account.id}/${upload}/${n}`;
+    if (part < total - 1) {
+      await store.savePart(key(part), req.body);
+      return res.json({ ok: true });
+    }
+    const pieces = await store.takeParts(Array.from({ length: total - 1 }, (_, n) => key(n)));
+    if (pieces.some((piece) => !piece)) fail(400, 'Part of the file did not arrive. Please try again.');
+    const text = await extractText(name, Buffer.concat([...pieces, req.body]));
+    if (!await store.getAccount(req.account.id)) fail(404, 'Account not found.');
+    res.status(201).json({ name, size: text.length, ...await store.saveDocument(req.account.id, name, text) });
   });
-  account.post('/documents/text', (req, res) => {
+  account.post('/documents/text', async (req, res) => {
     const name = requireText(req.body?.name, 'Title', 200);
     const text = requireText(req.body?.text, 'Text', 500_000);
-    res.status(201).json({ name, ...store.saveDocument(req.account.id, name, text) });
+    res.status(201).json({ name, ...await store.saveDocument(req.account.id, name, text) });
   });
-  account.get('/documents/:id', (req, res) => {
-    res.json(store.getDocument(req.account.id, Number(req.params.id)) ?? fail(404, 'Document not found.'));
+  account.get('/documents/:id', async (req, res) => {
+    res.json(await store.getDocument(req.account.id, Number(req.params.id)) ?? fail(404, 'Document not found.'));
   });
-  account.delete('/documents/:id', (req, res) => {
-    if (!store.deleteDocument(req.account.id, Number(req.params.id))) fail(404, 'Document not found.');
+  account.delete('/documents/:id', async (req, res) => {
+    if (!await store.deleteDocument(req.account.id, Number(req.params.id))) fail(404, 'Document not found.');
     res.json({ ok: true });
   });
 
   // Test chat: nothing is stored or sent to Meta.
   account.post('/test-chat', async (req, res) => {
-    if (!ai.status()) fail(503, 'Add your AI key in Settings first.');
+    if (!await ai.status()) fail(503, 'Add your AI key in Settings first.');
     const history = Array.isArray(req.body?.history) ? req.body.history.slice(-30) : [];
     const valid = history.every((m) => ['customer', 'ai'].includes(m?.author) && typeof m.text === 'string' && m.text.trim());
     if (!valid || history.at(-1)?.author !== 'customer') fail(400, 'Type a message first.');
     try {
       res.json(await agent.reply({
         account: req.account,
-        documents: store.documentTexts(req.account.id),
+        documents: await store.documentTexts(req.account.id),
         history: history.map(({ author, text }) => ({ author, text: text.slice(0, 4000) })),
         introduce: !history.some((m) => m.author === 'ai'),
       }));
@@ -234,42 +273,42 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
     const { platform } = req.body ?? {};
     if (!['facebook', 'instagram'].includes(platform)) fail(400, 'Choose Facebook or Instagram.');
     const details = await meta.connect(platform, requireText(req.body.token, 'Access token', 2000));
-    store.saveConnection(req.account.id, details);
+    await store.saveConnection(req.account.id, details);
     res.status(201).json({ platform, name: details.name });
   });
-  account.delete('/connections/:platform', (req, res) => {
-    if (!store.deleteConnection(req.account.id, req.params.platform)) fail(404, 'Not connected.');
+  account.delete('/connections/:platform', async (req, res) => {
+    if (!await store.deleteConnection(req.account.id, req.params.platform)) fail(404, 'Not connected.');
     res.json({ ok: true });
   });
 
   // Inbox
-  const findConversation = (req) =>
-    store.getConversation(req.account.id, Number(req.params.id)) ?? fail(404, 'Conversation not found.');
-  account.get('/conversations', (req, res) =>
-    res.json(store.listConversations(req.account.id, req.query.flagged === '1')));
-  account.get('/conversations/:id', (req, res) => {
-    const conversation = findConversation(req);
-    res.json({ ...conversation, messages: store.messages(conversation.id) });
+  const findConversation = async (req) =>
+    await store.getConversation(req.account.id, Number(req.params.id)) ?? fail(404, 'Conversation not found.');
+  account.get('/conversations', async (req, res) =>
+    res.json(await store.listConversations(req.account.id, req.query.flagged === '1')));
+  account.get('/conversations/:id', async (req, res) => {
+    const conversation = await findConversation(req);
+    res.json({ ...conversation, messages: await store.messages(conversation.id) });
   });
-  account.post('/conversations/:id/mode', (req, res) => {
-    const conversation = findConversation(req);
+  account.post('/conversations/:id/mode', async (req, res) => {
+    const conversation = await findConversation(req);
     if (!['ai', 'human'].includes(req.body?.mode)) fail(400, 'Unknown mode.');
-    store.setMode(req.account.id, conversation.id, req.body.mode);
+    await store.setMode(req.account.id, conversation.id, req.body.mode);
     res.json({ ok: true });
   });
-  account.post('/conversations/:id/resolve', (req, res) => {
-    store.clearFlag(req.account.id, findConversation(req).id);
+  account.post('/conversations/:id/resolve', async (req, res) => {
+    await store.clearFlag(req.account.id, (await findConversation(req)).id);
     res.json({ ok: true });
   });
   account.post('/conversations/:id/reply', async (req, res) => {
-    await worker.sendHuman(findConversation(req), requireText(req.body?.text, 'Message', 4000));
+    await worker.sendHuman(await findConversation(req), requireText(req.body?.text, 'Message', 4000));
     res.json({ ok: true });
   });
 
   api.use((req, res) => res.status(404).json({ error: 'Not found.' }));
   app.use((error, req, res, next) => {
     if (res.headersSent) return next(error);
-    if (error.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'The file is larger than 20 MB.' });
+    if (error.type === 'entity.too.large') return res.status(413).json({ error: 'That is too large to send.' });
     const status = error.status >= 400 && error.status < 600 ? error.status : 500;
     if (status === 500) log.error(error);
     res.status(status).json({ error: status === 500 ? 'Something went wrong. Please try again.' : error.message });

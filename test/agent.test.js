@@ -128,9 +128,9 @@ test('a key is saved, encrypted, only after it works', async () => {
     return { ok: key };
   } } };
   const ai = createAi({ store, services });
-  assert.equal(ai.status(), null);
+  assert.equal(await ai.status(), null);
   await assert.rejects(ai.connect('gemini', 'bad'));
-  assert.equal(ai.status(), null);
+  assert.equal(await ai.status(), null);
   await assert.rejects(ai.connect('constructor', 'x'), /Choose/);
   await ai.connect('gemini', 'good-key');
   assert.deepEqual(await ai.ask(), { ok: 'good-key' });

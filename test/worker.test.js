@@ -140,7 +140,7 @@ test('a restart in the middle of sending flags the chat instead of sending again
   s.store.flagInterruptedSends();
   await s.worker.tick();
   assert.deepEqual(s.sent, []);
-  assert.match(s.current().flag, /restarted/);
+  assert.match(s.current().flag, /interrupted/);
 });
 
 test('buttons are sent once, and become plain links if Meta refuses them', async () => {

@@ -26,13 +26,13 @@ function notify(text, bad = false) {
 }
 
 async function api(method, path, body) {
-  const form = body instanceof FormData;
+  const file = body instanceof Blob;
   let response;
   try {
     response = await fetch(`/api${path}`, {
       method,
-      headers: { 'x-requested-with': 'portal', ...(body && !form && { 'content-type': 'application/json' }) },
-      body: form ? body : body && JSON.stringify(body),
+      headers: { 'x-requested-with': 'portal', ...(body && { 'content-type': file ? 'application/octet-stream' : 'application/json' }) },
+      body: file ? body : body && JSON.stringify(body),
     });
   } catch {
     throw new Error('Could not reach the server. Check your connection.');
@@ -137,6 +137,17 @@ async function render() {
 }
 
 // Documents
+const PART_SIZE = 4 * 1024 * 1024;
+async function sendFile(file) {
+  if (file.size > 5 * PART_SIZE) throw new Error(`${file.name} is larger than 20 MB.`);
+  const upload = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
+  const parts = Math.max(1, Math.ceil(file.size / PART_SIZE));
+  for (let part = 0; part < parts; part++) {
+    const query = new URLSearchParams({ upload, name: file.name, part, parts });
+    await api('POST', here(`/documents/file?${query}`), file.slice(part * PART_SIZE, (part + 1) * PART_SIZE));
+  }
+}
+
 async function documentsView() {
   const documents = await api('GET', here('/documents'));
   const picker = h('input', { type: 'file', multiple: true, hidden: true, accept: '.pdf,.docx,.xlsx,.csv,.txt,.md', onchange: () => upload(picker.files) });
@@ -146,9 +157,7 @@ async function documentsView() {
     button.textContent = 'Reading files…';
     const problems = [];
     for (const file of files) {
-      const form = new FormData();
-      form.append('file', file);
-      try { await api('POST', here('/documents/file'), form); } catch (error) { problems.push(error.message); }
+      try { await sendFile(file); } catch (error) { problems.push(error.message); }
     }
     await start();
     if (problems.length) notify(problems.join(' '), true);
@@ -361,7 +370,6 @@ async function settingsView(account) {
           ? `Connected to ${ai.label} (${ai.model}). Used by all your businesses.`
           : 'The assistant needs this to write replies. One key works for all your businesses.')),
         h('button', { className: ai.label ? '' : 'primary', onclick: addAiKey }, ai.label ? 'Change key' : 'Add key'))),
-    !webhook.metaSecretSet && h('p', { className: 'warning' }, 'The Meta app secret is missing, so messages cannot arrive. Run "npm run setup" on the server.'),
     h('form', { className: 'panel', onsubmit: action(async () => {
       await api('PUT', here(), { name: name.value, tone: tone.value, instructions: instructions.value, enabled: Boolean(account.enabled),
         phone: phone.value, whatsapp: whatsapp.value, map_url: map.value, website: website.value });
@@ -375,6 +383,10 @@ async function settingsView(account) {
     h('div', {}, h('button', { className: 'primary' }, 'Save'))),
     h('section', { className: 'panel' }, h('h2', {}, 'Facebook and Instagram'),
       h('ul', { className: 'list' }, connection('facebook'), connection('instagram')),
+      h('div', { className: 'row between' }, h('p', { className: 'muted small' }, webhook.metaSecretSet || webhook.instagramSecretSet
+        ? `App secrets saved: ${[webhook.metaSecretSet && 'Facebook', webhook.instagramSecretSet && 'Instagram'].filter(Boolean).join(' and ')}.`
+        : 'Messages cannot arrive until you add your Meta app secrets.'),
+      h('button', { onclick: addMetaSecrets }, webhook.metaSecretSet || webhook.instagramSecretSet ? 'Change app secrets' : 'Add app secrets')),
       h('details', {}, h('summary', {}, 'Webhook details for your Meta app'),
         h('div', { className: 'stack' }, copy('Callback URL', webhook.callbackUrl), copy('Verify token', webhook.verifyToken)))),
     h('section', { className: 'panel' }, h('h2', {}, 'Delete this business'),
@@ -388,6 +400,18 @@ async function settingsView(account) {
           await start();
         }, true);
       } }, 'Delete business'))));
+}
+
+function addMetaSecrets() {
+  const box = () => h('input', { type: 'password', autocomplete: 'off' });
+  const [metaAppSecret, instagramAppSecret] = [box(), box()];
+  dialog('Add your Meta app secrets', h('div', { className: 'stack' },
+    field('Facebook app secret', metaAppSecret, 'In your Meta app: App settings, then Basic.'),
+    field('Instagram app secret', instagramAppSecret, 'In your Meta app: the Instagram setup page. Leave a box empty to keep what is saved.')), 'Save', async () => {
+    await api('PUT', '/meta-secrets', { metaAppSecret: metaAppSecret.value, instagramAppSecret: instagramAppSecret.value });
+    await start();
+    notify('Saved.');
+  });
 }
 
 function addAiKey() {

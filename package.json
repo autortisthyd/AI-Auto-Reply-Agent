@@ -9,14 +9,15 @@
   },
   "scripts": {
     "setup": "node scripts/setup.js",
+    "netlify-settings": "node scripts/netlify-settings.js",
     "start": "node --env-file-if-exists=.env src/index.js",
     "test": "node --test"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.25.0",
+    "@netlify/blobs": "^11.1.15",
     "express": "^5.3.0",
     "mammoth": "^1.13.1",
-    "multer": "^2.5.0",
     "read-excel-file": "^9.3.32",
     "unpdf": "^3.1.0",
     "zod": "^4.6.7"

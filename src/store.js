@@ -1,5 +1,7 @@
 import { encrypt, decrypt } from './secrets.js';
 
+const TAKEN_FOR = 90_000;
+
 // Every function that touches business data takes the account id, so one
 // account can never read or change another account's records.
 export function createStore(db, encryptionKey, now = Date.now) {
@@ -22,7 +24,12 @@ export function createStore(db, encryptionKey, now = Date.now) {
   const withToken = (row) => row && { ...row, token: decrypt(row.token, encryptionKey) };
   const touch = (id) => run('UPDATE conversations SET updated_at = ? WHERE id = ?', now(), id);
 
+  const parts = new Map();
+
   const store = {
+    // Groups several steps. On hosts without a disk, a group is saved in one go.
+    run: (work) => work(store),
+
     // Accounts
     listAccounts: () => all(`
       SELECT a.*,
@@ -148,8 +155,18 @@ export function createStore(db, encryptionKey, now = Date.now) {
       run('UPDATE conversations SET flag = NULL WHERE account_id = ? AND id = ?', accountId, id).changes > 0,
 
     // Work queue
-    dueConversations: () => all(`SELECT c.* FROM conversations c JOIN accounts a ON a.id = c.account_id
-      WHERE c.due_at <= ? AND c.mode = 'ai' AND a.enabled = 1 ORDER BY c.due_at LIMIT 50`, now()),
+    // Taken chats become due again later, in case whoever took them stops halfway.
+    takeDue(limit, busy = []) {
+      return transaction(() => {
+        const due = all(`SELECT c.* FROM conversations c JOIN accounts a ON a.id = c.account_id
+          WHERE c.due_at <= ? AND c.mode = 'ai' AND a.enabled = 1 ORDER BY c.due_at LIMIT 50`, now())
+          .filter((c) => !busy.includes(c.id)).slice(0, limit);
+        for (const c of due) run('UPDATE conversations SET due_at = ? WHERE id = ?', now() + TAKEN_FOR, c.id);
+        return due;
+      });
+    },
+    nextDue: () => get(`SELECT min(c.due_at) AS at FROM conversations c JOIN accounts a ON a.id = c.account_id
+      WHERE c.mode = 'ai' AND a.enabled = 1`).at,
     retryLater: (id, dueAt) => run(
       'UPDATE conversations SET due_at = ?, attempts = attempts + 1 WHERE id = ? AND due_at IS NOT NULL', dueAt, id),
     stopReplying: (id, reason) => run(
@@ -186,11 +203,11 @@ export function createStore(db, encryptionKey, now = Date.now) {
       touch(conversationId);
     },
     // After a crash we cannot know whether a half-sent message arrived, so a person checks it.
-    flagInterruptedSends() {
+    flagInterruptedSends(before = now() + 1) {
       transaction(() => {
-        run(`UPDATE conversations SET flag = 'The server restarted while sending a reply. Please check it arrived.'
-             WHERE id IN (SELECT conversation_id FROM messages WHERE status = 'sending')`);
-        run(`UPDATE messages SET status = 'failed' WHERE status = 'sending'`);
+        run(`UPDATE conversations SET flag = 'Sending a reply was interrupted. Please check it arrived.'
+             WHERE id IN (SELECT conversation_id FROM messages WHERE status = 'sending' AND created_at < ?)`, before);
+        run(`UPDATE messages SET status = 'failed' WHERE status = 'sending' AND created_at < ?`, before);
       });
     },
 
@@ -201,6 +218,18 @@ export function createStore(db, encryptionKey, now = Date.now) {
     },
     setSecret: (name, value) => run(
       'INSERT INTO secrets VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value', name, encrypt(value, encryptionKey)),
+
+    // Pieces of a file that is still being uploaded
+    savePart: (key, data) => { parts.set(key, data); },
+    takeParts: (keys) => keys.map((key) => { const part = parts.get(key); parts.delete(key); return part; }),
+
+    // Wrong passwords
+    loginFailures: (ip, since) => get('SELECT count(*) AS n FROM login_failures WHERE ip = ? AND at > ?', ip, since).n,
+    addLoginFailure(ip, since) {
+      run('DELETE FROM login_failures WHERE at <= ?', since);
+      run('INSERT INTO login_failures VALUES (?, ?)', ip, now());
+    },
+    clearLoginFailures: (ip) => run('DELETE FROM login_failures WHERE ip = ?', ip),
 
     // Portal sessions
     addSession: (hash, expiresAt) => {
