@@ -5,9 +5,10 @@ const FIELDS = { facebook: 'messages,message_echoes', instagram: 'messages' };
 
 export class MetaError extends Error {
   // retry: true only when Meta clearly did not accept the request.
-  constructor(message, { retry = false, uncertain = false, status = 502 } = {}) {
+  constructor(message, { retry = false, uncertain = false, status = 502, code } = {}) {
     super(message);
     Object.assign(this, { retry, uncertain, status });
+    if (code) this.code = code;
   }
 }
 
@@ -85,14 +86,29 @@ export function createMeta({ version = 'v27.0', fetch = globalThis.fetch } = {})
     throw new MetaError(`Meta refused the request: ${detail}`, {
       retry: response.status === 429 || Boolean(data.error?.is_transient) || [4, 32, 613].includes(data.error?.code),
       uncertain: response.status >= 500 && !data.error,
+      code: data.error?.code,
     });
+  }
+
+  // Reading a page's name needs a permission that answering messages does not. Without it, the app itself can
+  // still ask Meta which page a token belongs to.
+  async function pageOfToken(token, appSecret) {
+    const app = await call('facebook', '/app', token, { query: { fields: 'id' } });
+    const { data } = await call('facebook', '/debug_token', `${app.id}|${appSecret}`, { query: { input_token: token } });
+    if (data?.type !== 'PAGE' || !data.profile_id) {
+      throw new MetaError('This code does not belong to a Facebook page. Use the Generate button next to your page.', { status: 400 });
+    }
+    return { id: data.profile_id, name: `Facebook page ${data.profile_id}` };
   }
 
   return {
     // Checks a token, finds the page it belongs to and subscribes this app to its messages.
-    async connect(platform, token) {
+    async connect(platform, token, { appSecret } = {}) {
       const me = await call(platform, '/me', token, {
         query: { fields: platform === 'facebook' ? 'id,name' : 'user_id,username' },
+      }).catch((error) => {
+        if (platform !== 'facebook' || !appSecret || ![10, 100, 200].includes(error.code)) throw error;
+        return pageOfToken(token, appSecret);
       });
       const externalId = String((platform === 'facebook' ? me.id : me.user_id) ?? '');
       if (!externalId) throw new MetaError('Meta did not return an account for this token.', { status: 400 });

@@ -350,7 +350,7 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
   account.post('/connections', async (req, res) => {
     const { platform } = req.body ?? {};
     if (!['facebook', 'instagram'].includes(platform)) fail(400, 'Choose Facebook or Instagram.');
-    const details = await meta.connect(platform, requireText(req.body.token, 'Access token', 2000));
+    const details = await meta.connect(platform, requireText(req.body.token, 'Access token', 2000), { appSecret: (await metaSecrets()).metaAppSecret });
     await store.saveConnection(req.account.id, details);
     res.status(201).json({ platform, name: details.name });
   });

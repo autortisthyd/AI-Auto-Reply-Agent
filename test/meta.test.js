@@ -50,6 +50,25 @@ test('connects a page and subscribes it', async () => {
   assert.deepEqual(calls[1], ['POST', '/v27.0/10/subscribed_apps', 'messages,message_echoes']);
 });
 
+test('connects a page whose name may not be read', async () => {
+  const calls = [];
+  let owner = { type: 'PAGE', profile_id: '10' };
+  const fetch = async (url, options) => {
+    calls.push([options.method, url.pathname.replace('/v27.0', ''), options.headers.authorization]);
+    if (url.pathname.endsWith('/me')) return respond(400, { error: { code: 100, message: 'missing permission' } })();
+    if (url.pathname.endsWith('/app')) return respond(200, { id: '77' })();
+    if (url.pathname.endsWith('/debug_token')) return respond(200, { data: owner })();
+    return respond(200, { success: true })();
+  };
+  const meta = createMeta({ fetch });
+  const result = await meta.connect('facebook', 't', { appSecret: 's' });
+  assert.deepEqual([result.externalId, result.name], ['10', 'Facebook page 10']);
+  assert.deepEqual(calls.slice(2), [['GET', '/debug_token', 'Bearer 77|s'], ['POST', '/10/subscribed_apps', 'Bearer t']]);
+  owner = { type: 'USER', profile_id: undefined };
+  await assert.rejects(meta.connect('facebook', 't', { appSecret: 's' }), /does not belong to a Facebook page/);
+  await assert.rejects(meta.connect('facebook', 't'), /missing permission/);
+});
+
 test('marks which failures are safe to retry', async () => {
   const send = (fetch) => createMeta({ fetch }).sendText({ platform: 'facebook', external_id: '1', token: 't' }, 'c', 'hi');
   await assert.rejects(send(respond(429, { error: { code: 4, message: 'slow' } })), { retry: true, uncertain: false });
