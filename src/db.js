@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS conversations (
   mode TEXT NOT NULL DEFAULT 'ai' CHECK (mode IN ('ai', 'human')),
   flag TEXT,
   due_at INTEGER,
+  paused_until INTEGER,
   attempts INTEGER NOT NULL DEFAULT 0,
   introduced INTEGER NOT NULL DEFAULT 0,
   last_customer_at INTEGER,
@@ -94,6 +95,7 @@ export function openDb(file, journal = 'WAL') {
     ['documents', 'kind', "TEXT NOT NULL DEFAULT 'file'"], // file, link, or note (typed by the owner)
     ['accounts', 'password_hash', 'TEXT'], // Opens this business only.
     ['sessions', 'account_id', 'INTEGER'], // Empty for the owner, who sees every business.
+    ['conversations', 'paused_until', 'INTEGER'], // When the assistant may answer again after a person replied.
   ]) {
     const exists = db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column);
     if (!exists) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);

@@ -3,7 +3,7 @@ import { BUTTON_TEXT_LIMIT, splitMessage } from './meta.js';
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 const MAX_ATTEMPTS = 3;
-const MAX_REPLIES_PER_HOUR = 30;
+const MAX_REPLIES_PER_HOUR = 100; // Stops two robots answering each other for ever.
 // A short pause lets a customer finish a question they send in several messages.
 export const REPLY_DELAY = 1_000;
 
@@ -91,7 +91,6 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
       const messageId = await store.run((s) => {
         const claimed = s.claimAiReply(conversation, { text: result.text, sources: result.sources, buttons: result.buttons, seenMessageId });
         if (claimed === null) return null;
-        if (result.outcome === 'handover') s.setMode(conversation.account_id, id, 'human');
         if (result.outcome !== 'answered') s.setFlag(id, result.reason || 'A customer needs a reply from your team.');
         return claimed;
       });
@@ -109,15 +108,31 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
     }
   }
 
+  // The AI service could not write a reply, so the customer gets a short holding message instead of silence.
+  async function apologise(conversation) {
+    const reason = 'The assistant could not write a reply. Please answer this customer.';
+    const ready = await prepare(conversation);
+    if (!ready) return;
+    const { whatsapp, phone } = ready.account;
+    const text = `Thank you for your message. Our team will check this and reply to you shortly.${
+      whatsapp || phone ? ` You can also reach us on ${whatsapp || phone}.` : ''}`;
+    const messageId = await store.run((s) => {
+      const claimed = s.claimAiReply(conversation, { text, sources: [], seenMessageId: ready.seenMessageId });
+      if (claimed !== null) s.setFlag(conversation.id, reason);
+      return claimed;
+    });
+    if (messageId !== null) await deliver(ready.connection, conversation, messageId, text).catch((error) => log.error(error.message));
+  }
+
   async function handle(conversation) {
     try {
       await answer(conversation);
     } catch (error) {
       log.error(`Conversation ${conversation.id}: ${error.message}`);
       if (conversation.attempts + 1 >= MAX_ATTEMPTS) {
-        await store.stopReplying(conversation.id, 'The assistant could not write a reply. Please answer this customer.');
+        await apologise(conversation);
       } else {
-        await store.retryLater(conversation.id, now() + (error.kind === 'limit' ? 30_000 : retryDelay * (conversation.attempts + 1)));
+        await store.retryLater(conversation.id, now() + (error.kind === 'limit' ? 2 * retryDelay : retryDelay * (conversation.attempts + 1)));
       }
     }
   }

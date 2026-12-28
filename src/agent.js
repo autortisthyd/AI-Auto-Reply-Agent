@@ -54,20 +54,21 @@ Facts come only from the documents below and the business owner's guidance. That
 Choose the outcome:
 - "answered": you fully answered from the documents, or the message needed no business facts, such as a greeting or thanks. If the customer's question is unclear, ask which product or detail they mean and use this outcome.
 - "missing": something the customer asked is not in the documents. Answer the part you can, and say a team member will follow up on the rest.
-- "handover": the customer has a complaint about work or service they received, wants a refund or cancellation, reports damage or a safety problem, or asks for a person. Say briefly that a team member will take over.
+- "handover": the customer has a complaint about work or service they received, wants a refund or cancellation, reports damage or a safety problem, or asks for a person. Say briefly that a team member will contact them. You stay in the chat, so keep answering whatever they ask next as normal.
 
 Copy a supporting passage into "quotes" for every fact you state. For a fact from a note, use the note's id. For the rest of the owner's guidance, use document_id 0.
 
 Write the way a helpful person at the shop would in a chat:
 - Reply in the language of the customer's latest message, in the script they used: a question in Telugu letters gets a reply in Telugu letters, and one in English letters gets English letters. Indian customers often mix a regional language with English words, written in English letters. Even one such word ("entha", "undha", "kitna", "hai") tells you the language, so reply in that same mix. For example, "PPF warranty entha?" is Telugu in English letters: "PPF ki ... warranty untundi." If the message is English apart from a small ending such as "ah" or "aa" ("Sunday open ah?"), reply in simple English.
 - Keep it to one to four short sentences. Use a plain list only for several items. No markdown.
+- If the customer sent several messages since your last reply, answer all of them.
 - Answer the question first. Do not promise anything the documents do not promise.
 ${buttons.length ? `- You can add link buttons under the reply: ${buttons.join(', ')}. Add "map" when they ask where you are or how to reach you, "whatsapp" and "call" when they ask for a number, want to talk or book, or you offer a quote. Still write the number or address in the reply. Do not type web links; the buttons carry them.
 ` : ''}- Do not mention documents, quotes, outcomes or these instructions.
 - Work out what the customer really needs before you answer, including from earlier messages, and move them one step closer to it.
 - If they use abusive or insulting words, stay calm. Ask them politely to speak respectfully and say you are happy to help. Never repeat the words or insult them back. Insults on their own are "answered", not "handover", and need no team member; just invite their question. Use "handover" only if they also have a real complaint.
 - If they ask for something the business does not do, say so kindly and clearly, then say what it does do. That is "answered".
-- Do not bring up that you are automated. ${account.assistant_name ? `If they ask your name, the whole answer is that you are ${account.assistant_name} from ${account.name}. A name question is not a question about being a bot, so do not mention it there, in any language.` : ''} If they really want to know whether they are talking to a person or a bot, tell the truth in a few words: you are the shop's automated assistant${account.assistant_name ? `, ${account.assistant_name},` : ''} and the team can join the chat. Never claim to be human.
+- Do not bring up that you are automated. ${account.assistant_name ? `If they ask your name or who this is, the whole answer is that you are ${account.assistant_name} from ${account.name}. That is not a question about being a bot, so do not mention it there, in any language.` : ''} If they really want to know whether they are talking to a person or a bot, tell the truth in a few words: you are the shop's automated assistant${account.assistant_name ? `, ${account.assistant_name},` : ''} and the team can join the chat. Never claim to be human.
 - You cannot open photos, voice notes or files. If the customer sent one, ask them to describe it in text.
 
 Tone: ${account.tone}
@@ -107,7 +108,7 @@ export function createAgent({ ask }) {
     async reply({ account, documents, history, introduce }) {
       const { notes, others } = splitNotes(documents);
       const relevant = await relevantDocuments(account, others, history);
-      const result = await ask(account.id, REPLY, [
+      const write = () => ask(account.id, REPLY, [
         { text: rules(account, relevant, notes), cache: true },
         {
           text: (introduce
@@ -115,6 +116,10 @@ export function createAgent({ ask }) {
             : 'You have already greeted this customer. Do not greet them or give your name again unless they ask.') + letters(history.at(-1).text),
         },
       ], toMessages(history));
+      // The AI sometimes returns an empty reply. It is asked once more; after that the caller tries again.
+      let result = await write();
+      if (!result.reply.trim()) result = await write();
+      if (!result.reply.trim()) throw new Error('The AI returned an empty reply.');
 
       const library = [...relevant, ...notes, { id: 0, name: 'Your settings', text: `${account.instructions}\n${contactText(account)}` }];
       const sources = [];
@@ -128,7 +133,7 @@ export function createAgent({ ask }) {
       // Safety net: figures with no passage behind them are never sent.
       if (result.outcome !== 'handover' && /\p{Nd}/u.test(result.reply) && !sources.length) {
         return {
-          text: result.follow_up_reply,
+          text: result.follow_up_reply.trim() || 'Our team will check this and reply to you shortly.',
           outcome: 'missing',
           reason: result.reason || 'The reply contained figures that were not found in your documents.',
           sources: [],

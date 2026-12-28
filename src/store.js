@@ -1,5 +1,7 @@
 import { encrypt, decrypt } from './secrets.js';
 
+// After someone on the team replies, the assistant leaves that chat to them for this long.
+const PAUSE = 30 * 60_000;
 const TAKEN_FOR = 90_000;
 
 // Every function that touches business data takes the account id, so one
@@ -135,8 +137,8 @@ export function createStore(db, encryptionKey, now = Date.now) {
         run(`INSERT INTO messages (conversation_id, author, text, created_at) VALUES (?, 'customer', ?, ?)`,
           conversation.id, text, at);
         run(`UPDATE conversations SET last_customer_at = max(coalesce(last_customer_at, 0), ?), updated_at = ?,
-             attempts = 0, due_at = CASE WHEN mode = 'ai' THEN ? ELSE NULL END WHERE id = ?`,
-          at, now(), dueAt, conversation.id);
+             attempts = 0, due_at = CASE WHEN mode = 'ai' THEN ? WHEN ? IS NULL THEN NULL ELSE max(paused_until, ?) END WHERE id = ?`,
+          at, now(), dueAt, dueAt, dueAt, conversation.id);
         return true;
       });
     },
@@ -164,12 +166,13 @@ export function createStore(db, encryptionKey, now = Date.now) {
         const wait = at - asked;
         const instant = asked && wait >= 0 && wait < (typed.length >= 40 ? 10_000 : 3_000);
         if (instant || (!typed && text === '[template]')) return true; // Button messages are never typed by hand.
-        run(`UPDATE conversations SET mode = 'human', due_at = NULL, updated_at = ? WHERE id = ?`, now(), conversation.id);
+        run(`UPDATE conversations SET mode = 'human', due_at = NULL, paused_until = ?, updated_at = ? WHERE id = ?`,
+          now() + PAUSE, now(), conversation.id);
         return true;
       });
     },
     setMode(accountId, id, mode) {
-      return run(`UPDATE conversations SET mode = ?, due_at = NULL, attempts = 0,
+      return run(`UPDATE conversations SET mode = ?, due_at = NULL, paused_until = NULL, attempts = 0,
         flag = CASE WHEN ? = 'ai' THEN NULL ELSE flag END,
         introduced = CASE WHEN ? = 'ai' THEN 0 ELSE introduced END
         WHERE account_id = ? AND id = ?`, mode, mode, mode, accountId, id).changes > 0;
@@ -183,14 +186,14 @@ export function createStore(db, encryptionKey, now = Date.now) {
     takeDue(limit, busy = []) {
       return transaction(() => {
         const due = all(`SELECT c.* FROM conversations c JOIN accounts a ON a.id = c.account_id
-          WHERE c.due_at <= ? AND c.mode = 'ai' AND a.enabled = 1 ORDER BY c.due_at LIMIT 50`, now())
+          WHERE c.due_at <= ? AND (c.mode = 'ai' OR c.paused_until <= ?) AND a.enabled = 1 ORDER BY c.due_at LIMIT 50`, now(), now())
           .filter((c) => !busy.includes(c.id)).slice(0, limit);
-        for (const c of due) run('UPDATE conversations SET due_at = ? WHERE id = ?', now() + TAKEN_FOR, c.id);
+        for (const c of due) run(`UPDATE conversations SET mode = 'ai', paused_until = NULL, due_at = ? WHERE id = ?`, now() + TAKEN_FOR, c.id);
         return due;
       });
     },
     nextDue: () => get(`SELECT min(c.due_at) AS at FROM conversations c JOIN accounts a ON a.id = c.account_id
-      WHERE c.mode = 'ai' AND a.enabled = 1`).at,
+      WHERE (c.mode = 'ai' OR c.paused_until IS NOT NULL) AND a.enabled = 1`).at,
     retryLater: (id, dueAt) => run(
       'UPDATE conversations SET due_at = ?, attempts = attempts + 1 WHERE id = ? AND due_at IS NOT NULL', dueAt, id),
     stopReplying: (id, reason) => run(
@@ -215,7 +218,7 @@ export function createStore(db, encryptionKey, now = Date.now) {
     },
     addHumanReply(conversation, text) {
       return transaction(() => {
-        run(`UPDATE conversations SET mode = 'human', due_at = NULL WHERE id = ?`, conversation.id);
+        run(`UPDATE conversations SET mode = 'human', due_at = NULL, paused_until = ? WHERE id = ?`, now() + PAUSE, conversation.id);
         return Number(run(`INSERT INTO messages (conversation_id, author, text, status, created_at)
           VALUES (?, 'human', ?, 'sending', ?)`, conversation.id, text, now()).lastInsertRowid);
       });

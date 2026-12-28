@@ -77,22 +77,26 @@ test('a reply typed in the Facebook app takes over, but our own echo does not', 
   assert.equal(s.current().mode, 'human');
 });
 
-test('missing answers are flagged, and handovers also silence the AI', async () => {
+test('missing answers and handovers are flagged, and the AI keeps replying', async () => {
   const s = scene({ reply: ({ history }) => ({ outcome: history.at(-1).text, reason: 'Needs you' }) });
   s.say('m1', 'missing');
   await s.worker.tick();
   assert.deepEqual([s.current().flag, s.current().mode], ['Needs you', 'ai']);
   s.say('m2', 'handover');
   await s.worker.tick();
-  assert.equal(s.current().mode, 'human');
-  assert.equal(s.sent.length, 2);
+  assert.deepEqual([s.current().flag, s.current().mode], ['Needs you', 'ai']);
+  s.say('m3', 'answered');
+  await s.worker.tick();
+  assert.equal(s.sent.length, 3);
 });
 
-test('if Claude keeps failing, it stops after three tries and flags the chat', async () => {
+test('if the AI keeps failing, the customer gets a holding message and the chat is flagged', async () => {
   const s = scene({ reply: () => { throw new Error('down'); } });
   s.say('m1', 'hi');
   for (let i = 0; i < 6; i++) { await s.worker.tick(); s.clock.now += 60_000; }
   assert.equal(s.asked.length, 3);
+  assert.equal(s.sent.length, 1);
+  assert.match(s.sent[0], /Our team will check this/);
   assert.match(s.current().flag, /could not write a reply/);
 });
 
@@ -129,8 +133,8 @@ test('no reply after 24 hours, when switched off, or past the hourly cap', async
   assert.deepEqual(off.sent, []);
 
   const busy = scene();
-  for (let i = 0; i < 32; i++) { busy.say(`m${i}`, 'hi'); await busy.worker.tick(); }
-  assert.equal(busy.sent.length, 30);
+  for (let i = 0; i < 102; i++) { busy.say(`m${i}`, 'hi'); await busy.worker.tick(); }
+  assert.equal(busy.sent.length, 100);
 });
 
 test('a restart in the middle of sending flags the chat instead of sending again', async () => {
@@ -166,4 +170,37 @@ test('the echo of a message with buttons does not take over the chat', async () 
   s.say('m1', 'hi');
   await s.worker.tick();
   assert.equal(s.current().mode, 'ai');
+});
+
+test('after a person replies, the assistant waits 30 minutes and then answers what is still open', async () => {
+  const s = scene();
+  s.say('m1', 'hi');
+  await s.worker.tick();
+  s.clock.now += 60_000;
+  s.store.addEcho(s.chat, { mid: 'typed', text: 'Owner here', at: s.clock.now });
+  s.say('m2', 'price?');
+  await s.worker.tick();
+  assert.equal(s.sent.length, 1);
+  s.clock.now += 31 * 60_000;
+  await s.worker.tick();
+  assert.equal(s.sent.length, 2);
+  s.store.setMode(s.account.id, s.chat.id, 'human');
+  s.say('m3', 'more?');
+  s.clock.now += 5 * 3_600_000;
+  await s.worker.tick();
+  assert.equal(s.sent.length, 2);
+});
+
+test('a long chat gets a reply to every message', async () => {
+  let s;
+  s = scene({ reply: () => ({ text: `Answer ${s.asked.length}`, buttons: s.asked.length % 2 ? [{ title: 'Map', url: 'https://x.y' }] : [] }) });
+  for (let i = 1; i <= 25; i++) {
+    s.say(`m${i}`, `question ${i}`);
+    s.clock.now += 1_500;
+    await s.worker.tick();
+    s.clock.now += 4_000;
+    // Instagram sends each reply back under a different id.
+    s.store.addEcho(s.chat, i % 2 ? { mid: `e${i}`, text: '[template]', body: '', at: s.clock.now } : { mid: `e${i}`, text: `Answer ${i}`, at: s.clock.now });
+    assert.equal(s.sent.length, i);
+  }
 });

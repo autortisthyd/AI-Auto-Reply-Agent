@@ -71,8 +71,9 @@ Paste each token in that business's **Settings** in the portal. Then switch on *
 
 - It replies about one second after a customer stops typing, plus the time the AI takes.
 - If the documents do not cover a question, it says your team will follow up and marks the chat **Needs you**.
-- Complaints, refunds and requests for a person stop the assistant in that chat until you hand it back.
-- Replying from the Facebook or Instagram app also takes over the chat.
+- Complaints, refunds and requests for a person are marked **Needs you**. The assistant keeps replying.
+- When you reply, from the portal or from the Facebook or Instagram app, the assistant leaves that chat to you for 30 minutes. Then it answers anything still waiting. **Take over** stops it until you hand the chat back.
+- If the AI service fails, the customer gets a short message that your team will reply, and the chat is marked **Needs you**.
 - Meta allows normal replies only within 24 hours of the customer's last message.
 - It cannot open photos or voice notes.
 

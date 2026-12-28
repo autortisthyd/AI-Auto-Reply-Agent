@@ -198,3 +198,9 @@ test('the reply is asked for in the customer\'s own letters', () => withClaude([
   assert.match(requests[0].body.system[1].text, /Telugu letters/);
   assert.doesNotMatch(requests[1].body.system[1].text, /Telugu/);
 }));
+
+test('an empty reply is asked for again, and never sent', () => withClaude(
+  [claude({}), claude({ reply: 'Hello' }), claude({}), claude({ reply: ' ' })], async (agent) => {
+    assert.equal((await agent.reply({ account, documents, history: ask('hi') })).text, 'Hello');
+    await assert.rejects(agent.reply({ account, documents, history: ask('hi') }), /empty reply/);
+  }));

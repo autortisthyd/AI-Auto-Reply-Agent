@@ -265,7 +265,7 @@ async function viewDocument(id) {
 // Test chat
 const OUTCOME = {
   missing: 'Not fully covered by your documents. In a real chat, this would be flagged for you.',
-  handover: 'In a real chat, the assistant would now stop and leave this to you.',
+  handover: 'In a real chat, this would be flagged for you. The assistant keeps replying.',
 };
 
 // Turns web addresses and phone numbers inside a message into links.
@@ -368,7 +368,7 @@ function drawChat(box, c) {
   box.replaceChildren(
     h('div', { className: 'row between' },
       h('div', {}, h('h2', {}, c.customer_name || 'Customer'),
-        h('p', { className: 'muted small' }, c.mode === 'ai' ? 'The assistant is handling this chat' : 'Your team is handling this chat')),
+        h('p', { className: 'muted small' }, c.mode === 'ai' ? 'The assistant is handling this chat' : c.paused_until ? 'Your team replied, so the assistant is waiting 30 minutes' : 'Your team is handling this chat')),
       c.mode === 'ai' ? h('button', { onclick: change('/mode', { mode: 'human' }) }, 'Take over')
         : h('button', { onclick: change('/mode', { mode: 'ai' }) }, 'Hand back to assistant')),
     ...(c.flag ? [h('div', { className: 'warning row between' }, h('span', {}, c.flag), h('button', { onclick: change('/resolve') }, 'Mark as done'))] : []),
@@ -380,7 +380,7 @@ function drawChat(box, c) {
         input.value = '';
       } finally { drawChat(box, await getChat()); }
     }) }, input, h('button', { className: 'primary' }, 'Send')),
-    h('p', { className: 'muted small' }, c.mode === 'ai' ? 'Sending a reply also takes over the chat.'
+    h('p', { className: 'muted small' }, c.mode === 'ai' ? 'If you reply, the assistant leaves this chat to you for 30 minutes.'
       : 'After you hand back, the assistant answers from the customer\'s next message.'));
   if (typing) input.focus();
   chat.scrollTop = atEnd ? 1e6 : oldChat.scrollTop;
