@@ -145,16 +145,25 @@ export function createStore(db, encryptionKey, now = Date.now) {
       return transaction(() => {
         if (get('SELECT 1 FROM meta_ids WHERE conversation_id = ? AND mid = ?', conversation.id, mid)) return false;
         run('INSERT INTO meta_ids VALUES (?, ?)', conversation.id, mid);
-        // Meta can echo our own message back before it has told us the message's id.
-        const sending = all(`SELECT text FROM messages WHERE conversation_id = ? AND status = 'sending'`, conversation.id);
-        // Buttons come back without text, and links can be added to the text we sent.
-        if (sending.some((m) => m.text.includes(body.trim()) || body.includes(m.text))) return false;
+        // Our own message can come back before Meta has told us its id, or on Instagram under a different id.
+        const typed = body.trim();
+        const ours = all(`SELECT text, status, buttons FROM messages
+          WHERE conversation_id = ? AND author != 'customer' AND created_at > ?`, conversation.id, now() - 10 * 60_000);
+        const same = (m) => {
+          if (!typed) return text === '[template]' && m.buttons !== '[]'; // Buttons come back without text.
+          if (typed === m.text.trim()) return true;
+          // Links can be added to the text we sent, and a long message comes back in pieces.
+          const sure = m.status === 'sending' || Math.min(typed.length, m.text.length) >= 40;
+          return sure && (typed.includes(m.text) || m.text.includes(typed));
+        };
+        if (ours.some(same)) return false;
         run(`INSERT INTO messages (conversation_id, author, text, created_at) VALUES (?, 'human', ?, ?)`,
           conversation.id, text, at);
         // Meta's own instant replies look the same as a person's, except that nobody types that fast.
         const { last_customer_at: asked } = get('SELECT last_customer_at FROM conversations WHERE id = ?', conversation.id);
         const wait = at - asked;
-        if (asked && wait >= 0 && wait < (body.length >= 40 ? 10_000 : 3_000)) return true;
+        const instant = asked && wait >= 0 && wait < (typed.length >= 40 ? 10_000 : 3_000);
+        if (instant || (!typed && text === '[template]')) return true; // Button messages are never typed by hand.
         run(`UPDATE conversations SET mode = 'human', due_at = NULL, updated_at = ? WHERE id = ?`, now(), conversation.id);
         return true;
       });

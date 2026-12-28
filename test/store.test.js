@@ -57,15 +57,43 @@ test('an instant automatic message does not silence the assistant, but a person 
   const { store } = setup();
   const account = connectedAccount(store);
   const auto = 'Looking for our studio? We would love to welcome you! Find us on Google Maps.';
-  const after = (wait, text, order = 'after') => {
-    const chat = store.openConversation(account.id, 'facebook', `c-${wait}-${text.length}-${order}`);
+  const after = (wait, text, body) => {
+    const chat = store.openConversation(account.id, 'facebook', `c-${wait}-${text.length}`);
     store.addCustomerMessage(chat, { mid: `m-${chat.id}`, text: 'where is your shop?', at: 100_000, dueAt: 1 });
-    store.addEcho(chat, { mid: `e-${chat.id}`, text, at: 100_000 + wait });
+    store.addEcho(chat, { mid: `e-${chat.id}`, text, body, at: 100_000 + wait });
     const { mode, due_at: due } = store.conversationById(chat.id);
     return [mode, due, store.messages(chat.id).length];
   };
   assert.deepEqual(after(1_200, auto), ['ai', 1, 2]);
   assert.deepEqual(after(500, 'Welcome!'), ['ai', 1, 2]);
   assert.deepEqual(after(6_000, 'Yes, open'), ['human', null, 2]);
+  assert.deepEqual(after(20_000, '[template]', ''), ['ai', 1, 2]);
   assert.deepEqual(after(45_000, auto), ['human', null, 2]);
+});
+
+test('our own replies coming back under another id do not silence the assistant', () => {
+  const { store } = setup();
+  const account = connectedAccount(store, { platform: 'instagram' });
+  const chat = store.openConversation(account.id, 'instagram', 'c');
+  const ask = (mid) => store.addCustomerMessage(chat, { mid, text: 'where?', at: Date.now() - 60_000, dueAt: 1 });
+  const reply = (text, buttons) => {
+    const id = store.claimAiReply(chat, { text, sources: [], buttons, seenMessageId: store.lastCustomerMessageId(chat.id) });
+    store.recordMid(chat.id, `sent-${id}`);
+    store.finishMessage(id, chat.id, 'done');
+  };
+  const echo = (mid, text, body) => store.addEcho(chat, { mid, text, body, at: Date.now() });
+  const mode = () => store.conversationById(chat.id).mode;
+  ask('1');
+  reply('Hello! I am Preethi.', []);
+  assert.equal(echo('e1', 'Hello! I am Preethi.'), false);
+  assert.equal(echo('e2', '[image]', ''), true);
+  assert.equal(mode(), 'human');
+  store.setMode(account.id, chat.id, 'ai');
+  ask('2');
+  reply('Our studio is in Kollur. Yes, we are open.', [{ title: 'Map', url: 'https://x.y' }]);
+  assert.equal(echo('e3', '[template]', ''), false);
+  assert.equal(mode(), 'ai');
+  assert.equal(echo('e4', '[template]', ''), false);
+  assert.equal(echo('e5', 'Yes'), true);
+  assert.equal(mode(), 'human');
 });
