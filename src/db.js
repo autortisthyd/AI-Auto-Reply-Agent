@@ -90,6 +90,8 @@ export function openDb(file, journal = 'WAL') {
     ['accounts', 'map_url', "TEXT NOT NULL DEFAULT ''"],
     ['accounts', 'website', "TEXT NOT NULL DEFAULT ''"],
     ['messages', 'buttons', "TEXT NOT NULL DEFAULT '[]'"],
+    ['accounts', 'assistant_name', "TEXT NOT NULL DEFAULT ''"],
+    ['documents', 'kind', "TEXT NOT NULL DEFAULT 'file'"], // file, link, or note (typed by the owner)
     ['accounts', 'password_hash', 'TEXT'], // Opens this business only.
     ['sessions', 'account_id', 'INTEGER'], // Empty for the owner, who sees every business.
   ]) {

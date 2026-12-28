@@ -107,10 +107,10 @@ export function createCloudStore({ blobs, encryptionKey, now = Date.now, wait = 
 
   const cloud = {
     run,
-    async saveDocument(accountId, name, text) {
+    async saveDocument(accountId, name, text, options) {
       const key = `documents/${crypto.randomUUID()}`;
       await blobs.set(key, text);
-      return droppingTexts(accountId, (s) => s.saveDocument(accountId, name, JSON.stringify({ key, size: text.length })));
+      return droppingTexts(accountId, (s) => s.saveDocument(accountId, name, JSON.stringify({ key, size: text.length }), options));
     },
     deleteDocument: (accountId, id) => droppingTexts(accountId, (s) => s.deleteDocument(accountId, id)),
     deleteAccount: (id) => droppingTexts(id, (s) => s.deleteAccount(id)),

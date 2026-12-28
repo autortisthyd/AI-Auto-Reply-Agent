@@ -66,7 +66,7 @@ test('documents are kept, replaced and removed for good', async () => {
   const b = await store.createAccount('B');
   const saved = await store.saveDocument(a.id, 'prices', 'fan 100');
   await store.saveDocument(b.id, 'prices', 'fan 900');
-  assert.deepEqual(await store.saveDocument(a.id, 'prices', 'fan 2000'), { id: saved.id, replaced: true });
+  assert.deepEqual(await store.saveDocument(a.id, 'prices', 'fan 2000'), { id: saved.id, name: 'prices', replaced: true });
   const other = copy('docs');
   assert.deepEqual((await other.documentTexts(a.id)).map((d) => d.text), ['fan 2000']);
   assert.deepEqual((await other.listDocuments(a.id)).map((d) => d.size), [8]);

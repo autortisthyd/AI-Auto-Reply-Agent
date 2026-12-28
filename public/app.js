@@ -142,6 +142,7 @@ function sidebar() {
 
 function render() {
   stopPolling();
+  delete root.dataset.edited;
   if (!state.accountId) {
     root.replaceChildren(h('div', { className: 'shell' }, sidebar(), h('main', {}, h('div', { className: 'panel' },
       h('h1', {}, 'Add your first business'),
@@ -175,44 +176,74 @@ function render() {
 
 // Documents
 const PART_SIZE = 4 * 1024 * 1024;
-async function sendFile(file) {
+async function sendFile(file, keep) {
   if (file.size > 5 * PART_SIZE) throw new Error(`${file.name} is larger than 20 MB.`);
   const upload = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
   const parts = Math.max(1, Math.ceil(file.size / PART_SIZE));
   for (let part = 0; part < parts; part++) {
-    const query = new URLSearchParams({ upload, name: file.name, part, parts });
+    const query = new URLSearchParams({ upload, name: file.name, part, parts, ...(keep && { keep: '1' }) });
     await api('POST', here(`/documents/file?${query}`), file.slice(part * PART_SIZE, (part + 1) * PART_SIZE));
   }
 }
 
+// Asks which of two things to do. Closing the box means neither.
+function choose(title, text, first, second) {
+  return new Promise((resolve) => {
+    let picked = null;
+    const pick = (value) => () => { picked = value; box.close(); };
+    const box = h('dialog', { onclose: () => { box.remove(); resolve(picked); } }, h('div', { className: 'stack' }, h('h2', {}, title), h('p', {}, text),
+      h('div', { className: 'row' }, h('button', { className: 'primary', onclick: pick('first') }, first), h('button', { onclick: pick('second') }, second),
+        h('button', { onclick: pick(null) }, 'Skip this file'))));
+    document.body.append(box);
+    box.showModal();
+  });
+}
+
+const drafts = {};
+const KIND = { file: 'File', link: 'Web page', note: 'Typed by you' };
 function documentsView(account, { documents }) {
-  const picker = h('input', { type: 'file', multiple: true, hidden: true, accept: '.pdf,.docx,.xlsx,.csv,.txt,.md', onchange: () => upload(picker.files) });
-  const button = h('button', { className: 'primary', onclick: () => picker.click() }, 'Choose files');
+  const picker = h('input', { type: 'file', multiple: true, hidden: true, accept: '.pdf,.docx,.xlsx,.csv,.txt,.md', onchange: () => upload([...picker.files]) });
+  const add = h('button', { type: 'button', onclick: () => picker.click() }, 'Add files');
   async function upload(files) {
-    button.disabled = true;
-    button.textContent = 'Reading files…';
+    add.disabled = true;
+    add.textContent = 'Reading files…';
     const problems = [];
+    let count = 0;
     for (const file of files) {
-      try { await sendFile(file); } catch (error) { problems.push(error.message); }
+      const known = state.saved[account.id].documents.some((d) => d.name === file.name);
+      const answer = known ? await choose(`You already have ${file.name}`, 'Keep both, or replace the old one with this one?', 'Keep both', 'Replace the old one') : 'second';
+      if (!answer) continue;
+      try { await sendFile(file, answer === 'first'); count++; } catch (error) { problems.push(error.message); }
     }
     await start();
     if (problems.length) notify(problems.join(' '), true);
-    else notify(files.length === 1 ? 'Document added.' : `${files.length} documents added.`);
+    else if (count) notify(count === 1 ? 'Document added.' : `${count} documents added.`);
   }
-  const drop = h('div', { className: 'drop',
+  const text = h('textarea', { rows: 5, maxLength: 1500000, value: drafts[account.id] ?? '', 'aria-label': 'Teach the assistant',
+    placeholder: 'Type or paste anything: prices, offers, rules for replies, or a link to a web page', oninput: () => { drafts[account.id] = text.value; } });
+  const drop = h('form', { className: 'panel teach',
     ondragover: (e) => { e.preventDefault(); drop.classList.add('over'); },
     ondragleave: () => drop.classList.remove('over'),
-    ondrop: (e) => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files.length) upload(e.dataTransfer.files); } },
-  h('p', {}, 'Drop price lists, warranty terms and specifications here'), button, picker,
-  h('p', { className: 'muted small' }, 'PDF, Word, Excel, CSV or text, up to 20 MB each. A file with the same name replaces the old one.'));
+    ondrop: (e) => { drop.classList.remove('over'); if (e.dataTransfer.files.length) { e.preventDefault(); upload([...e.dataTransfer.files]); } },
+    onsubmit: action(async () => {
+      if (!text.value.trim()) throw new Error('Type something first, or add a file.');
+      const { added, problems } = await api('POST', here('/documents/text'), { text: text.value });
+      drafts[account.id] = '';
+      await start();
+      if (problems.length) notify(problems.join(' '), true);
+      else notify(added.length === 1 ? 'Saved. The assistant knows it now.' : `Saved ${added.length} things. The assistant knows them now.`);
+    }) },
+  h('h2', {}, 'Teach the assistant'), text, picker,
+  h('div', { className: 'row' }, h('button', { className: 'primary' }, 'Save'), add,
+    h('span', { className: 'muted small' }, 'You can also drop files here. PDF, Word, Excel, CSV or text, up to 20 MB each. Put each link on its own line.')));
 
   return h('div', { className: 'stack' }, drop,
     h('section', { className: 'panel' },
-      h('div', { className: 'row between' }, h('h2', {}, 'What the assistant knows'), h('button', { onclick: () => typeFacts() }, 'Type information')),
+      h('h2', {}, 'What the assistant knows'),
       documents.length
         ? h('ul', { className: 'list' }, documents.map((d) => h('li', {},
           h('div', {}, h('button', { className: 'link', onclick: action(() => viewDocument(d.id)) }, d.name),
-            h('div', { className: 'muted small' }, `Updated ${time(d.updated_at)}`)),
+            h('div', { className: 'muted small' }, `${KIND[d.kind]}, updated ${time(d.updated_at)}`)),
           h('button', { className: 'link danger', 'aria-label': `Delete ${d.name}`, onclick: () => dialog(`Delete ${d.name}?`,
             h('p', {}, 'The assistant will stop using it straight away. This cannot be undone.'), 'Delete', async () => {
               await api('DELETE', here(`/documents/${d.id}`));
@@ -223,19 +254,9 @@ function documentsView(account, { documents }) {
 
 async function viewDocument(id) {
   const d = await api('GET', here(`/documents/${id}`));
-  const text = h('textarea', { rows: 16, value: d.text, maxLength: 500000 });
+  const text = h('textarea', { rows: 16, value: d.text, maxLength: 1500000 });
   dialog(d.name, field('This is the text the assistant reads', text, 'You can correct it here.'), 'Save changes', async () => {
-    await api('POST', here('/documents/text'), { name: d.name, text: text.value });
-    await start();
-    notify('Saved.');
-  });
-}
-
-function typeFacts() {
-  const name = h('input', { required: true, maxLength: 200, placeholder: 'Delivery and opening hours' });
-  const text = h('textarea', { required: true, rows: 9, maxLength: 500000 });
-  dialog('Type information', h('div', { className: 'stack' }, field('Title', name), field('Information', text)), 'Save', async () => {
-    await api('POST', here('/documents/text'), { name: name.value, text: text.value });
+    await api('PUT', here(`/documents/${id}`), { text: text.value });
     await start();
     notify('Saved.');
   });
@@ -387,6 +408,7 @@ function pollInbox() {
 function settingsView(account, { ai }) {
   const { webhook, owner } = state;
   const name = h('input', { required: true, maxLength: 100, value: account.name });
+  const assistantName = h('input', { maxLength: 40, value: account.assistant_name, placeholder: 'Preethi' });
   const tone = h('input', { required: true, maxLength: 200, value: account.tone });
   const instructions = h('textarea', { maxLength: 4000, value: account.instructions, placeholder: 'For bulk orders, ask for their phone number and city.' });
 
@@ -426,12 +448,13 @@ function settingsView(account, { ai }) {
         h('button', { className: account.has_password ? '' : 'primary', onclick: () => setPassword(account) }, account.has_password ? 'Change password' : 'Set password'))),
     h('form', { className: 'panel', onsubmit: action(async () => {
       await api('PUT', here(), { name: name.value, tone: tone.value, instructions: instructions.value, enabled: Boolean(account.enabled),
-        phone: phone.value, whatsapp: whatsapp.value, map_url: map.value, website: website.value });
+        phone: phone.value, whatsapp: whatsapp.value, map_url: map.value, website: website.value, assistant_name: assistantName.value });
       await start();
       notify('Saved.');
     }) },
-    h('h2', {}, 'How the assistant writes'), field('Business name', name), field('Tone', tone),
-    field('Extra guidance', instructions, 'Put prices and product facts in Documents, not here.'),
+    h('h2', {}, 'How the assistant writes'), field('Business name', name),
+    field('Assistant\'s name', assistantName, 'Customers see this name in replies.'), field('Tone', tone),
+    field('Extra guidance', instructions, 'Rules for every reply. Put prices and product facts in Documents.'),
     h('h2', {}, 'Contact buttons'), h('p', { className: 'muted' }, 'Customers can tap these when they ask for your number, WhatsApp or location.'),
     field('WhatsApp number', whatsapp), field('Phone number', phone), field('Google Maps link', map), field('Website', website),
     h('div', {}, h('button', { className: 'primary' }, 'Save'))),
@@ -490,6 +513,22 @@ function connect(platform) {
     notify(`Connected to ${result.name}.`);
   });
 }
+
+// Shows changes made on another device: when this page is opened again, and once a minute while it is in view.
+async function catchUp() {
+  if (document.hidden || !state.accountId || document.querySelector('dialog') || !root.querySelector('main')) return;
+  const before = JSON.stringify(state.saved[state.accountId]) + JSON.stringify(state.accounts);
+  const typing = () => root.contains(document.activeElement) && document.activeElement.matches('input:not([type=checkbox]), textarea');
+  try {
+    if (!await load()) return;
+    const same = before === JSON.stringify(state.saved[state.accountId]) + JSON.stringify(state.accounts);
+    const unsaved = state.tab === 'settings' && root.dataset.edited;
+    if (!same && !typing() && !unsaved && !document.querySelector('dialog') && state.tab !== 'inbox') render();
+  } catch { /* tried again later */ }
+}
+document.addEventListener('visibilitychange', catchUp);
+setInterval(catchUp, 60_000);
+root.addEventListener('input', () => { root.dataset.edited = 'yes'; });
 
 // On a first visit the login page is already showing, so only real problems need a message.
 start().catch((error) => { if (!root.children.length) { showLogin(); notify(error.message, true); } });

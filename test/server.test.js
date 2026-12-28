@@ -21,6 +21,10 @@ const ai = { status: () => aiStatus, connect: async (service, key) => {
   if (key === 'bad') throw Object.assign(new Error('no'), { kind: 'key' });
   aiStatus = { service, label: 'Google Gemini', model: 'm' };
 } };
+const readPage = async (link) => {
+  if (link.includes('broken')) throw Object.assign(new Error(`This link could not be opened: ${link}`), { status: 400 });
+  return { name: 'Offers', text: `Web page: ${link}` };
+};
 const worker = createWorker({ store, agent, meta, log: quiet });
 const config = { baseUrl: 'http://localhost', passwordHash: hashPassword('a-test-password'), verifyToken: 'verify', metaAppSecret: 'fb', instagramAppSecret: 'ig' };
 let server;
@@ -28,7 +32,7 @@ let base;
 let cookie = '';
 
 before(async () => {
-  server = createApp({ store, ai, agent, meta, worker, config, log: quiet }).listen(0, '127.0.0.1');
+  server = createApp({ store, ai, agent, meta, worker, config, readPage, log: quiet }).listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -132,6 +136,35 @@ test('Meta app secrets typed in the portal are used and never shown', async () =
   assert.equal((await webhook({ object: 'page', entry: [] }, typed)).status, 200);
   assert.equal((await webhook({ object: 'instagram', entry: [] }, 'ig')).status, 200);
   assert.ok(!JSON.stringify((await api('GET', '/overview')).data).includes(typed));
+});
+
+test('text and links from one box are all kept, for that business only', async () => {
+  const { data: shop } = await api('POST', '/accounts', { name: 'Box' });
+  const path = `/accounts/${shop.id}/documents`;
+  const add = (text) => api('POST', `${path}/text`, { text });
+  const list = async () => (await api('GET', path)).data.map((d) => [d.name, d.kind]).sort();
+
+  const mixed = await add('We only do cars and bikes.\nSee https://a.example/x for more\nhttps://a.example/offers\nhttps://broken.example/');
+  assert.deepEqual([mixed.status, mixed.data.added, mixed.data.problems.length], [201, ['We only do cars and bikes.', 'Offers'], 1]);
+  await add('We only do cars and bikes.\nA second note with the same first line');
+  await add('https://a.example/other');
+  assert.deepEqual(await list(), [['Offers', 'link'], ['Offers (2)', 'link'], ['We only do cars and bikes.', 'note'], ['We only do cars and bikes. (2)', 'note']].sort());
+  assert.equal((await add('https://broken.example/')).status, 400);
+  assert.equal((await add('   ')).status, 400);
+
+  const send = (text, extra) => api('POST', `${path}/file?${new URLSearchParams({ upload: crypto.randomUUID(), name: 'prices.txt', part: 0, parts: 1, ...extra })}`, new Blob([text]));
+  await send('old');
+  assert.equal((await send('newer', { keep: '1' })).data.name, 'prices (2).txt');
+  assert.equal((await send('newest')).data.name, 'prices.txt');
+  const docs = (await api('GET', path)).data;
+  assert.equal(docs.length, 6);
+  const note = docs.find((d) => d.kind === 'note');
+  assert.equal((await api('PUT', `${path}/${note.id}`, { text: 'changed' })).status, 200);
+  const changed = (await api('GET', `${path}/${note.id}`)).data;
+  assert.deepEqual([changed.text, changed.kind], ['changed', 'note']);
+
+  const { data: saved } = await api('PUT', `/accounts/${shop.id}`, { ...shop, assistant_name: '  Preethi ' });
+  assert.equal(saved.assistant_name, 'Preethi');
 });
 
 test('a business password opens that business and nothing else', async () => {

@@ -42,10 +42,10 @@ export function createStore(db, encryptionKey, now = Date.now) {
       const { lastInsertRowid } = run('INSERT INTO accounts (name, enabled, created_at) VALUES (?, 1, ?)', name, now());
       return store.getAccount(lastInsertRowid);
     },
-    updateAccount(id, { name, tone, instructions, enabled, phone = '', whatsapp = '', map_url = '', website = '' }) {
+    updateAccount(id, { name, tone, instructions, enabled, phone = '', whatsapp = '', map_url = '', website = '', assistant_name = '' }) {
       transaction(() => {
-        run('UPDATE accounts SET name = ?, tone = ?, instructions = ?, enabled = ?, phone = ?, whatsapp = ?, map_url = ?, website = ? WHERE id = ?',
-          name, tone, instructions, enabled ? 1 : 0, phone, whatsapp, map_url, website, id);
+        run('UPDATE accounts SET name = ?, tone = ?, instructions = ?, enabled = ?, phone = ?, whatsapp = ?, map_url = ?, website = ?, assistant_name = ? WHERE id = ?',
+          name, tone, instructions, enabled ? 1 : 0, phone, whatsapp, map_url, website, assistant_name, id);
         // Switching off cancels waiting replies, so nothing old is sent later.
         if (!enabled) run('UPDATE conversations SET due_at = NULL WHERE account_id = ?', id);
       });
@@ -66,20 +66,23 @@ export function createStore(db, encryptionKey, now = Date.now) {
 
     // Documents
     listDocuments: (accountId) => all(
-      'SELECT id, name, length(text) AS size, updated_at FROM documents WHERE account_id = ? ORDER BY name', accountId),
-    documentTexts: (accountId) => all('SELECT id, name, text FROM documents WHERE account_id = ? ORDER BY id', accountId),
+      'SELECT id, name, kind, length(text) AS size, updated_at FROM documents WHERE account_id = ? ORDER BY name', accountId),
+    documentTexts: (accountId) => all('SELECT id, name, kind, text FROM documents WHERE account_id = ? ORDER BY id', accountId),
     getDocument: (accountId, id) => get('SELECT * FROM documents WHERE account_id = ? AND id = ?', accountId, id),
-    // A document with the same name is replaced, so a new price list takes over from the old one.
-    saveDocument(accountId, name, text) {
+    // A document with the same name is replaced, unless both should be kept.
+    saveDocument(accountId, wanted, text, { kind = 'file', keep = false } = {}) {
       return transaction(() => {
-        const existing = get('SELECT id FROM documents WHERE account_id = ? AND name = ?', accountId, name);
+        const find = (name) => get('SELECT id FROM documents WHERE account_id = ? AND name = ?', accountId, name);
+        let name = wanted;
+        for (let n = 2; keep && find(name); n++) name = wanted.replace(/(\.\w{1,5})?$/, (ending) => ` (${n})${ending}`);
+        const existing = find(name);
         if (existing) {
           run('UPDATE documents SET text = ?, updated_at = ? WHERE id = ?', text, now(), existing.id);
-          return { id: existing.id, replaced: true };
+          return { id: existing.id, name, replaced: true };
         }
         const { lastInsertRowid } = run(
-          'INSERT INTO documents (account_id, name, text, updated_at) VALUES (?, ?, ?, ?)', accountId, name, text, now());
-        return { id: Number(lastInsertRowid), replaced: false };
+          'INSERT INTO documents (account_id, name, text, kind, updated_at) VALUES (?, ?, ?, ?, ?)', accountId, name, text, kind, now());
+        return { id: Number(lastInsertRowid), name, replaced: false };
       });
     },
     deleteDocument: (accountId, id) =>

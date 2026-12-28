@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { extractText } from './documents.js';
 import { parseEvents, validSignature } from './meta.js';
 import { hashPassword, randomToken, sha256, verifyPassword } from './secrets.js';
+import { readPage as readWebPage } from './webpage.js';
 import { REPLY_DELAY } from './worker.js';
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -12,6 +13,8 @@ const LOGIN_WINDOW = 15 * 60_000;
 const MAX_LOGIN_FAILURES = 10;
 const PART_SIZE = 4 * 1024 * 1024;
 const MAX_PARTS = 5;
+const MAX_TEXT = 1_500_000;
+const MAX_LINKS = 10;
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
@@ -35,7 +38,7 @@ function webLink(value, label) {
   return link;
 }
 
-export function createApp({ store, ai, agent, meta, worker, config, log = console }) {
+export function createApp({ store, ai, agent, meta, worker, config, readPage = readWebPage, log = console }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 'loopback');
@@ -102,7 +105,7 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
     if (req.method !== 'GET' && req.get('x-requested-with') !== 'portal') fail(403, 'Request blocked.');
     next();
   });
-  api.use(express.json({ limit: '2mb' }));
+  api.use(express.json({ limit: '5mb' }));
 
   const cookie = { httpOnly: true, sameSite: 'strict', secure: config.baseUrl.startsWith('https:'), path: '/' };
   const sessionHash = (req) => {
@@ -232,6 +235,7 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
       whatsapp: phoneNumber(body.whatsapp, 'WhatsApp number'),
       map_url: webLink(body.map_url, 'Google Maps link'),
       website: webLink(body.website, 'Website'),
+      assistant_name: String(body.assistant_name ?? '').replace(/\s+/g, ' ').trim().slice(0, 40),
     })));
   });
   account.put('/password', ownerOnly, async (req, res) => {
@@ -284,12 +288,33 @@ export function createApp({ store, ai, agent, meta, worker, config, log = consol
     if (pieces.some((piece) => !piece)) fail(400, 'Part of the file did not arrive. Please try again.');
     const text = await extractText(name, Buffer.concat([...pieces, req.body]));
     if (!await store.getAccount(req.account.id)) fail(404, 'Account not found.');
-    res.status(201).json({ name, size: text.length, ...await store.saveDocument(req.account.id, name, text) });
+    res.status(201).json({ size: text.length, ...await store.saveDocument(req.account.id, name, text, { keep: req.query.keep === '1' }) });
   });
+  // Whatever was typed or pasted in the box. A line that is only a link is opened and read; the rest is a note.
   account.post('/documents/text', async (req, res) => {
-    const name = requireText(req.body?.name, 'Title', 200);
-    const text = requireText(req.body?.text, 'Text', 500_000);
-    res.status(201).json({ name, ...await store.saveDocument(req.account.id, name, text) });
+    const lines = requireText(req.body?.text, 'Information', MAX_TEXT).split('\n');
+    const isLink = (line) => /^https?:\/\/\S+$/i.test(line.trim()) && URL.canParse(line.trim());
+    const links = [...new Set(lines.filter(isLink).map((line) => line.trim()))];
+    if (links.length > MAX_LINKS) fail(400, `Add up to ${MAX_LINKS} links at a time.`);
+    const added = [];
+    const problems = [];
+    const note = lines.filter((line) => !isLink(line)).join('\n').trim();
+    if (note) {
+      const first = note.split('\n')[0].trim();
+      const name = first.length > 60 ? `${first.slice(0, 57).trim()}...` : first;
+      added.push(await store.saveDocument(req.account.id, name, note, { kind: 'note', keep: true }));
+    }
+    for (const page of await Promise.allSettled(links.map((link) => readPage(link)))) {
+      if (page.status === 'fulfilled') added.push(await store.saveDocument(req.account.id, page.value.name, page.value.text, { kind: 'link', keep: true }));
+      else problems.push(page.reason.status ? page.reason.message : 'A link could not be read.');
+    }
+    if (!added.length) fail(400, problems.join(' '));
+    res.status(201).json({ added: added.map((d) => d.name), problems });
+  });
+  account.put('/documents/:id', async (req, res) => {
+    const current = await store.getDocument(req.account.id, Number(req.params.id)) ?? fail(404, 'Document not found.');
+    await store.saveDocument(req.account.id, current.name, requireText(req.body?.text, 'Text', MAX_TEXT), { kind: current.kind });
+    res.json({ ok: true });
   });
   account.get('/documents/:id', async (req, res) => {
     res.json(await store.getDocument(req.account.id, Number(req.params.id)) ?? fail(404, 'Document not found.'));

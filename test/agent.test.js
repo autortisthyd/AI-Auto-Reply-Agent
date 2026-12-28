@@ -45,7 +45,8 @@ test('a fact backed by a document is sent with its source', () => withClaude(
     assert.deepEqual(result.sources, [{ name: 'prices.txt', quote: 'Price: ₹4,999' }]);
     const { body, beta } = requests[0];
     assert.match(body.system[0].text, /Turbo Fan/);
-    assert.match(body.system[1].text, /automated assistant/);
+    assert.match(body.system[1].text, /greeting/);
+    assert.match(body.system[0].text, /Never claim to be human/);
     assert.equal(body.output_config.format.type, 'json_schema');
     assert.equal(body.fallbacks, 'default');
     assert.match(beta, /server-side-fallback/);
@@ -178,3 +179,22 @@ test('a busy, used-up or slow Gemini model hands over to a backup', async () => 
   const bad = make({ a: [401], b: [200] });
   assert.deepEqual([await bad.run(), bad.used.join()], ['key', 'a']);
 });
+
+test('the assistant uses its name, and short notes are followed as rules', () => withClaude(
+  [claude({ reply: 'Pickup is free within 10 km.', quotes: [{ document_id: 9, text: 'free within 10 km' }] })],
+  async (agent, requests) => {
+    const note = { id: 9, kind: 'note', name: 'Pickup', text: 'Pickup is free within 10 km' };
+    const result = await agent.reply({ account: { ...account, assistant_name: 'Preethi' }, documents: [...documents, note], history: ask('pickup?'), introduce: true });
+    assert.deepEqual([result.outcome, result.sources[0].name], ['answered', 'Pickup']);
+    const [rules, greeting] = requests[0].body.system.map((part) => part.text);
+    assert.match(rules, /You are Preethi/);
+    assert.ok(rules.indexOf('free within 10 km') > rules.indexOf('Guidance from the business owner'));
+    assert.match(greeting, /Preethi/);
+  }));
+
+test('the reply is asked for in the customer\'s own letters', () => withClaude([claude({ reply: 'సరే' }), claude({ reply: 'ok' })], async (agent, requests) => {
+  await agent.reply({ account, documents, history: ask('చాలా దూరం') });
+  await agent.reply({ account, documents, history: ask('chala dooram') });
+  assert.match(requests[0].body.system[1].text, /Telugu letters/);
+  assert.doesNotMatch(requests[1].body.system[1].text, /Telugu/);
+}));
