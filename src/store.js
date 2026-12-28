@@ -154,6 +154,10 @@ export function createStore(db, encryptionKey, now = Date.now) {
         if (sending.some((m) => m.text.includes(body.trim()) || body.includes(m.text))) return false;
         run(`INSERT INTO messages (conversation_id, author, text, created_at) VALUES (?, 'human', ?, ?)`,
           conversation.id, text, at);
+        // Meta's own instant replies look the same as a person's, except that nobody types that fast.
+        const { last_customer_at: asked } = get('SELECT last_customer_at FROM conversations WHERE id = ?', conversation.id);
+        const wait = at - asked;
+        if (asked && wait >= 0 && wait < (body.length >= 40 ? 10_000 : 3_000)) return true;
         run(`UPDATE conversations SET mode = 'human', due_at = NULL, updated_at = ? WHERE id = ?`, now(), conversation.id);
         return true;
       });

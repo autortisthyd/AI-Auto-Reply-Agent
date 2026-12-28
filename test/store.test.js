@@ -52,3 +52,20 @@ test('deleting an account removes all of its records', () => {
     assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n, 0, table);
   }
 });
+
+test('an instant automatic message does not silence the assistant, but a person does', () => {
+  const { store } = setup();
+  const account = connectedAccount(store);
+  const auto = 'Looking for our studio? We would love to welcome you! Find us on Google Maps.';
+  const after = (wait, text, order = 'after') => {
+    const chat = store.openConversation(account.id, 'facebook', `c-${wait}-${text.length}-${order}`);
+    store.addCustomerMessage(chat, { mid: `m-${chat.id}`, text: 'where is your shop?', at: 100_000, dueAt: 1 });
+    store.addEcho(chat, { mid: `e-${chat.id}`, text, at: 100_000 + wait });
+    const { mode, due_at: due } = store.conversationById(chat.id);
+    return [mode, due, store.messages(chat.id).length];
+  };
+  assert.deepEqual(after(1_200, auto), ['ai', 1, 2]);
+  assert.deepEqual(after(500, 'Welcome!'), ['ai', 1, 2]);
+  assert.deepEqual(after(6_000, 'Yes, open'), ['human', null, 2]);
+  assert.deepEqual(after(45_000, auto), ['human', null, 2]);
+});
