@@ -97,3 +97,16 @@ test('our own replies coming back under another id do not silence the assistant'
   assert.equal(echo('e5', 'Yes'), true);
   assert.equal(mode(), 'human');
 });
+
+test('automatic messages that arrive late and out of order do not silence the assistant', () => {
+  const { store } = setup();
+  const account = connectedAccount(store);
+  const chat = store.openConversation(account.id, 'facebook', 'late');
+  const start = Date.now() - 60_000;
+  store.addCustomerMessage(chat, { mid: 'c1', text: 'hi', at: start, dueAt: 1 });
+  store.addCustomerMessage(chat, { mid: 'c2', text: 'ppf', at: start + 30_000, dueAt: 1 });
+  store.addEcho(chat, { mid: 'e1', text: 'Welcome to our studio! '.repeat(4), at: start + 1_000 });
+  assert.equal(store.getConversation(account.id, chat.id).mode, 'ai');
+  store.addEcho(chat, { mid: 'e2', text: 'This is the owner, I will call you.', at: start + 25_000 });
+  assert.equal(store.getConversation(account.id, chat.id).mode, 'human');
+});

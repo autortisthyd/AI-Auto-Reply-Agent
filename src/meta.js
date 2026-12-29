@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 
 const HOST = 'https://graph.facebook.com';
 const FIELDS = { facebook: 'messages,message_echoes', instagram: 'messages' };
+const COMMENT_FIELDS = { facebook: 'feed', instagram: 'comments' };
 
 export class MetaError extends Error {
   // retry: true only when Meta clearly did not accept the request.
@@ -42,6 +43,25 @@ export function parseEvents(body) {
       echo,
       ...(echo && { body: message.text ?? '' }),
     }];
+  }));
+}
+
+// New comments under posts: { platform, pageId, commentId, postId, customerId, customerName, text, at }.
+// Answers inside a thread are left out, so people talking to each other are not interrupted.
+export function parseComments(body) {
+  if (!Array.isArray(body?.entry)) return [];
+  return body.entry.flatMap((entry) => (entry.changes ?? []).flatMap(({ field, value: v }) => {
+    const common = { pageId: String(entry.id), customerId: v?.from?.id && String(v.from.id) };
+    if (body.object === 'page' && field === 'feed' && v?.item === 'comment' && v.verb === 'add' && v.comment_id) {
+      if (v.parent_id && v.parent_id !== v.post_id) return [];
+      return [{ ...common, platform: 'facebook', commentId: String(v.comment_id), postId: v.post_id, customerName: v.from?.name,
+        text: v.message?.trim() || '[picture]', at: v.created_time ? v.created_time * 1000 : Date.now() }];
+    }
+    if (body.object === 'instagram' && field === 'comments' && v?.id && !v.parent_id) {
+      return [{ ...common, platform: 'instagram', commentId: String(v.id), postId: v.media?.id, customerName: v.from?.username,
+        text: v.text?.trim() || '[picture]', at: entry.time ? (entry.time < 1e12 ? entry.time * 1000 : entry.time) : Date.now() }];
+    }
+    return [];
   }));
 }
 
@@ -129,6 +149,26 @@ export function createMeta({ version = 'v27.0', fetch = globalThis.fetch, baseUr
     return { id: data[0].id, name: data[0].username ?? data[0].id };
   }
 
+  async function send(connection, recipient, text, buttons) {
+    // Instagram has no call button, so there it opens our page with one. Meta accepts only https links.
+    const callPage = baseUrl.startsWith('https://') && connection.account_id ? `${baseUrl}/call/${connection.account_id}` : '';
+    const meta = buttons
+      .map((b) => (b.phone && connection.platform !== 'facebook' ? { title: b.title, url: callPage } : b))
+      .filter((b) => b.url || b.phone)
+      .map((b) => (b.url ? { type: 'web_url', url: b.url, title: b.title } : { type: 'phone_number', payload: b.phone, title: b.title }));
+    const message = meta.length
+      ? { attachment: { type: 'template', payload: { template_type: 'button', text, buttons: meta } } }
+      : { text };
+    return call(`/${connection.external_id}/messages`, connection.token, {
+      method: 'POST',
+      body: {
+        recipient,
+        message,
+        ...(connection.platform === 'facebook' && { messaging_type: 'RESPONSE' }),
+      },
+    });
+  }
+
   return {
     // Checks a token, finds the page it belongs to and subscribes this app to its messages.
     async connect(platform, token, { appSecret } = {}) {
@@ -137,25 +177,39 @@ export function createMeta({ version = 'v27.0', fetch = globalThis.fetch, baseUr
       return { platform, externalId: String(id), name, token };
     },
 
-    async sendText(connection, customerId, text, buttons = []) {
-      // Instagram has no call button, so there it opens our page with one. Meta accepts only https links.
-      const callPage = baseUrl.startsWith('https://') && connection.account_id ? `${baseUrl}/call/${connection.account_id}` : '';
-      const meta = buttons
-        .map((b) => (b.phone && connection.platform !== 'facebook' ? { title: b.title, url: callPage } : b))
-        .filter((b) => b.url || b.phone)
-        .map((b) => (b.url ? { type: 'web_url', url: b.url, title: b.title } : { type: 'phone_number', payload: b.phone, title: b.title }));
-      const message = meta.length
-        ? { attachment: { type: 'template', payload: { template_type: 'button', text, buttons: meta } } }
-        : { text };
-      const data = await call(`/${connection.external_id}/messages`, connection.token, {
-        method: 'POST',
-        body: {
-          recipient: { id: customerId },
-          message,
-          ...(connection.platform === 'facebook' && { messaging_type: 'RESPONSE' }),
-        },
+    // Asks Meta to report new comments. Needs more permissions than messages, so it is separate from connecting.
+    async watchComments(connection) {
+      const fields = `${FIELDS[connection.platform]},${COMMENT_FIELDS[connection.platform]}`;
+      await call(`/${connection.external_id}/subscribed_apps`, connection.token, { method: 'POST', query: { subscribed_fields: fields } });
+    },
+
+    async recentComments(connection) {
+      const { data = [] } = await call(`/${connection.external_id}/media`, connection.token, {
+        query: { fields: 'id,comments.limit(50){id,text,timestamp,username,from}', limit: 15 },
       });
-      return data.message_id;
+      return data.flatMap((post) => (post.comments?.data ?? []).map((c) => ({
+        commentId: String(c.id), postId: post.id, customerId: c.from?.id && String(c.from.id), customerName: c.username ?? c.from?.username,
+        text: c.text?.trim() || '[picture]', at: Date.parse(c.timestamp) || Date.now(),
+      })));
+    },
+
+    // What the post says, so "price?" can be understood. Replies work without it.
+    async postText(connection, postId) {
+      const field = connection.platform === 'facebook' ? 'message' : 'caption';
+      return call(`/${postId}`, connection.token, { query: { fields: field } }).then((post) => post[field] ?? '', () => '');
+    },
+
+    async replyToComment(connection, commentId, message) {
+      await call(`/${commentId}/${connection.platform === 'facebook' ? 'comments' : 'replies'}`, connection.token, { method: 'POST', body: { message } });
+    },
+
+    async sendPrivateReply(connection, commentId, text, buttons = []) {
+      const data = await send(connection, { comment_id: commentId }, text, buttons);
+      return { recipientId: data.recipient_id && String(data.recipient_id), mid: data.message_id };
+    },
+
+    async sendText(connection, customerId, text, buttons = []) {
+      return (await send(connection, { id: customerId }, text, buttons)).message_id;
     },
 
     async showTyping(connection, customerId) {

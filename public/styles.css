@@ -56,6 +56,13 @@ main { padding: 28px clamp(16px, 4vw, 44px) 48px; max-width: 1120px; width: 100%
 .switch input::after { content: ""; position: absolute; width: 20px; height: 20px; border-radius: 50%; background: #fff; top: 3px; left: 3px; transition: left .15s; }
 .switch input:checked { background: var(--accent); }
 .switch input:checked::after { left: 21px; }
+.switch input:disabled { opacity: .45; cursor: not-allowed; }
+.places { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 22px; margin-bottom: 14px; }
+.places.off .switch input { opacity: .45; }
+.switch.small { gap: 8px; }
+.switch.small input { width: 34px; height: 20px; }
+.switch.small input::after { width: 14px; height: 14px; }
+.switch.small input:checked::after { left: 17px; }
 
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 22px; overflow-x: auto; }
 .tabs button { border: 0; background: none; border-radius: 0; padding: 10px 14px; color: var(--muted); border-bottom: 3px solid transparent; white-space: nowrap; }
@@ -104,7 +111,27 @@ dialog .row { justify-content: flex-end; }
 #notice.show { opacity: 1; }
 #notice.bad { background: var(--danger); }
 
+.totals { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.total { display: grid; justify-items: start; gap: 2px; padding: 16px; text-align: left; font-weight: 400; }
+.total strong { font-size: 34px; line-height: 1.15; }
+.total .row { margin-top: 8px; gap: 6px; }
+button[aria-pressed=true] { border-color: var(--accent); background: var(--tint); }
+.tag { border-radius: 6px; padding: 2px 8px; font-size: 12px; font-weight: 600; background: #eaeeec; color: var(--muted); white-space: nowrap; }
+.tag.good { background: #dff3e4; color: #1c6b34; }
+.tag.bad { background: #fbe3e0; color: var(--danger); }
+.reply { border-top: 1px solid var(--line); }
+.reply summary { display: flex; align-items: center; gap: 10px; padding: 11px 2px; font-size: 14px; list-style: none; }
+.reply summary::-webkit-details-marker { display: none; }
+.reply summary strong { color: var(--ink); white-space: nowrap; }
+.reply .line { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reply .when { font-size: 13px; white-space: nowrap; }
+
 @media (max-width: 860px) {
+  .totals { gap: 8px; }
+  .total { padding: 10px; }
+  .total strong { font-size: 26px; }
+  .reply summary { flex-wrap: wrap; }
+  .reply .line { flex-basis: 100%; order: 1; }
   .tabs button { padding: 10px 9px; }
   .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .side { padding: 12px; gap: 10px; }

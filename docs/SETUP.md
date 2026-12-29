@@ -52,12 +52,14 @@ One Meta app serves every business in the portal. Meta moves its menus around, s
 1. At [developers.facebook.com](https://developers.facebook.com/apps), create a **Business** app and add **Messenger** and **Instagram** (API setup with Unified login).
 2. Copy the app secret from **App settings > Basic**. In the portal, open **Settings > Add app secrets** and paste it as the Facebook app secret.
 3. In the portal, open **Settings > Webhook details**. Enter that callback URL and verify token in the webhook section of both Messenger and Instagram.
-4. Subscribe Messenger to `messages` and `message_echoes`, and Instagram to `messages`.
+4. Subscribe Messenger to `messages` and `message_echoes`, and Instagram to `messages`. For comment replies, also subscribe the Page to `feed` and Instagram to `comments`.
 
 ## 4. Connect a business
 
 - **Facebook:** in the Messenger settings, add the Page and generate its access token. It needs `pages_messaging` and `pages_manage_metadata`.
 - **Instagram:** use a Business or Creator account. On the **API setup with Unified login** page, add the account as an Instagram Tester, accept the invite in Instagram, then generate its token. In the Instagram app, allow access to messages under the connected tools setting.
+
+For comment replies, the Facebook token also needs `pages_read_engagement`, `pages_read_user_content` and `pages_manage_engagement`, and the Instagram one needs `instagram_manage_comments`. Then switch on **Settings > Comment replies**.
 
 Paste each token in that business's **Settings** in the portal. Then switch on **Automatic replies**.
 
@@ -72,11 +74,14 @@ The portal has public pages for Meta's app details: `/privacy`, `/terms` and `/d
 ## How it behaves
 
 - It replies about one second after a customer stops typing, plus the time the AI takes.
+- The main switch turns every reply on or off. The small ones below it do the same for Facebook or Instagram alone, for messages and comments. Whatever arrives while a switch is off stays in the inbox and is not answered later.
 - If the documents do not cover a question, it says your team will follow up and marks the chat **Needs you**.
 - Complaints, refunds and requests for a person are marked **Needs you**. The assistant keeps replying.
 - When you reply, from the portal or from the Facebook or Instagram app, the assistant leaves that chat to you for 3 minutes. Then it answers anything still waiting. **Take over** stops it until you hand the chat back.
 - If the AI service fails, the customer gets a short message that your team will reply, and the chat is marked **Needs you**.
 - Meta allows normal replies only within 24 hours of the customer's last message.
+- With **Comment replies** on, each new comment gets one private message about what was asked and one short public reply in varied words. If Meta refuses the private message, the public reply asks them to message you instead. Replies inside comment threads are left alone.
+- Meta announces Instagram comments only to apps with Advanced Access. Until then they are looked up every five minutes on the 15 newest posts.
 - It cannot open photos or voice notes.
 
 ## AI service and costs

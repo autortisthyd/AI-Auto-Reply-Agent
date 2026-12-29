@@ -2,7 +2,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractText } from './documents.js';
-import { parseEvents, validSignature } from './meta.js';
+import { parseComments, parseEvents, validSignature } from './meta.js';
 import { hashPassword, randomToken, sha256, verifyPassword } from './secrets.js';
 import { readPage as readWebPage } from './webpage.js';
 import { REPLY_DELAY } from './worker.js';
@@ -93,13 +93,20 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
       return res.sendStatus(403);
     }
     let events;
+    let comments;
     try {
-      events = parseEvents(JSON.parse(req.body.toString('utf8')));
+      const body = JSON.parse(req.body.toString('utf8'));
+      events = parseEvents(body);
+      comments = parseComments(body);
     } catch {
       return res.sendStatus(400);
     }
     // Messages are saved before we confirm, so Meta sends them again if saving fails.
-    if (events.length) await store.run((s) => {
+    if (events.length || comments.length) await store.run((s) => {
+      for (const comment of comments) {
+        const connection = s.findConnection(comment.platform, comment.pageId);
+        if (connection) s.addComments(connection, [comment]);
+      }
       for (const event of events) {
         const connection = s.findConnection(event.platform, event.pageId);
         if (!connection) {
@@ -109,8 +116,7 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
         const conversation = s.openConversation(connection.account_id, event.platform, event.customerId);
         if (event.echo) s.addEcho(conversation, event);
         else {
-          const { enabled } = s.getAccount(connection.account_id);
-          s.addCustomerMessage(conversation, { ...event, dueAt: enabled ? Date.now() + REPLY_DELAY : null });
+          s.addCustomerMessage(conversation, { ...event, dueAt: s.isOn(connection.account_id, event.platform) ? Date.now() + REPLY_DELAY : null });
         }
       }
     });
@@ -267,6 +273,11 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
       assistant_name: String(body.assistant_name ?? '').replace(/\s+/g, ' ').trim().slice(0, 40),
     })));
   });
+  account.put('/platforms/:platform', async (req, res) => {
+    if (!['facebook', 'instagram'].includes(req.params.platform)) fail(400, 'Choose Facebook or Instagram.');
+    if (typeof req.body?.on !== 'boolean') fail(400, 'Choose on or off.');
+    res.json(shown(await store.setPlatform(req.account.id, req.params.platform, req.body.on)));
+  });
   account.put('/password', ownerOnly, async (req, res) => {
     await store.setAccountPassword(req.account.id, await newPassword(req.body?.password, req.account.id));
     res.json({ ok: true });
@@ -381,7 +392,27 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     if (!['facebook', 'instagram'].includes(platform)) fail(400, 'Choose Facebook or Instagram.');
     const details = await meta.connect(platform, requireText(req.body.token, 'Access token', 2000), { appSecret: (await metaSecrets()).metaAppSecret });
     await store.saveConnection(req.account.id, details);
+    // Connecting asks for messages only, so comments are asked for again when they are switched on.
+    if (req.account.comments_since !== null) {
+      await meta.watchComments(await store.getConnection(req.account.id, platform)).catch((error) => log.warn(`Comments: ${error.message}`));
+    }
     res.status(201).json({ platform, name: details.name });
+  });
+  // Replies to comments. Meta is asked first, so the owner sees straight away if a permission is missing.
+  account.get('/comments', async (req, res) => res.json(await store.listComments(req.account.id)));
+  account.put('/comments', async (req, res) => {
+    const on = req.body?.on === true;
+    const problems = [];
+    if (on) {
+      const connections = (await Promise.all(['facebook', 'instagram'].map((p) => store.getConnection(req.account.id, p)))).filter(Boolean);
+      if (!connections.length) fail(400, 'Connect Facebook or Instagram first.');
+      for (const connection of connections) {
+        const name = connection.platform === 'facebook' ? 'Facebook' : 'Instagram';
+        await meta.watchComments(connection).catch((error) => problems.push(`${name}: ${error.message}`));
+      }
+    }
+    await store.setComments(req.account.id, on);
+    res.json({ on, problems });
   });
   account.delete('/connections/:platform', async (req, res) => {
     if (!await store.deleteConnection(req.account.id, req.params.platform)) fail(404, 'Not connected.');
@@ -402,6 +433,11 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     const offset = Number(req.query.offset ?? 0);
     return Number.isInteger(offset) && Math.abs(offset) <= 900 ? offset : fail(400, 'Unknown time zone.');
   };
+  account.get('/dashboard', async (req, res) => {
+    const { period = 'day', only = 'all' } = req.query;
+    if (!['day', 'week', 'month'].includes(period) || !['all', 'complicated', 'good'].includes(only)) fail(400, 'Unknown view.');
+    res.json(await store.dashboard(req.account.id, offsetOf(req), period, only));
+  });
   account.get('/history', async (req, res) => res.json(await store.listDays(req.account.id, offsetOf(req))));
   account.get('/history/:day', async (req, res) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(req.params.day)) fail(400, 'Unknown day.');

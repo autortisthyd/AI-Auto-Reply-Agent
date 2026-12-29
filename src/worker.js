@@ -1,3 +1,4 @@
+import { createCommentReplies } from './comments.js';
 import { BUTTON_TEXT_LIMIT, splitMessage } from './meta.js';
 
 const MINUTE = 60_000;
@@ -9,6 +10,8 @@ export const REPLY_DELAY = 1_000;
 
 export function createWorker({ store, agent, meta, log = console, now = Date.now, retryDelay = 5_000 }) {
   const active = new Set();
+  const activeComments = new Set();
+  const comments = createCommentReplies({ store, agent, meta, log, now });
 
   // Retries only when Meta clearly did not accept the message, so a customer never gets it twice.
   async function sendPiece(connection, customerId, piece, buttons) {
@@ -89,9 +92,10 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
         introduce: !conversation.introduced,
       });
       const messageId = await store.run((s) => {
-        const claimed = s.claimAiReply(conversation, { text: result.text, sources: result.sources, buttons: result.buttons, seenMessageId });
+        const problem = result.outcome === 'answered' ? null : result.reason || 'A customer needs a reply from your team.';
+        const claimed = s.claimAiReply(conversation, { text: result.text, sources: result.sources, buttons: result.buttons, seenMessageId, problem });
         if (claimed === null) return null;
-        if (result.outcome !== 'answered') s.setFlag(id, result.reason || 'A customer needs a reply from your team.');
+        if (problem) s.setFlag(id, problem);
         return claimed;
       });
       if (messageId === null) return;
@@ -117,7 +121,7 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
     const text = `Thank you for your message. Our team will check this and reply to you shortly.${
       whatsapp || phone ? ` You can also reach us on ${whatsapp || phone}.` : ''}`;
     const messageId = await store.run((s) => {
-      const claimed = s.claimAiReply(conversation, { text, sources: [], seenMessageId: ready.seenMessageId });
+      const claimed = s.claimAiReply(conversation, { text, sources: [], seenMessageId: ready.seenMessageId, problem: reason });
       if (claimed !== null) s.setFlag(conversation.id, reason);
       return claimed;
     });
@@ -140,12 +144,24 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
   return {
     // Handles everything due now. Different chats run side by side; one chat never overlaps itself.
     async tick() {
-      const room = 10 - active.size;
-      if (room <= 0) return;
-      const due = await store.takeDue(room, [...active]);
-      due.forEach((c) => active.add(c.id));
-      await Promise.all(due.map((c) => handle(c).finally(() => active.delete(c.id))));
+      const chats = async () => {
+        const room = 10 - active.size;
+        if (room <= 0) return;
+        const due = await store.takeDue(room, [...active]);
+        due.forEach((c) => active.add(c.id));
+        await Promise.all(due.map((c) => handle(c).finally(() => active.delete(c.id))));
+      };
+      // Fewer at a time, so a busy post does not slow down the chats.
+      const underPosts = async () => {
+        const room = 3 - activeComments.size;
+        if (room <= 0) return;
+        const due = await store.takeDueComments(room, [...activeComments]);
+        due.forEach((c) => activeComments.add(c.id));
+        await Promise.all(due.map((c) => comments.handle(c).catch((error) => log.error(error)).finally(() => activeComments.delete(c.id))));
+      };
+      await Promise.all([chats(), underPosts()]);
     },
+    lookUpComments: comments.lookUp,
 
     // For hosts that stop the program between requests: handles what is due now or very soon, then ends.
     async drain(limit = 20_000) {
@@ -171,7 +187,8 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
       store.flagInterruptedSends();
       const run = (job) => job().catch((error) => log.error(error));
       const timer = setInterval(() => run(this.tick), 500);
-      return () => clearInterval(timer);
+      const lookUps = setInterval(() => run(comments.lookUp), MINUTE);
+      return () => { clearInterval(timer); clearInterval(lookUps); };
     },
   };
 }

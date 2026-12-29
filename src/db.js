@@ -63,6 +63,28 @@ CREATE TABLE IF NOT EXISTS meta_ids (
   mid TEXT NOT NULL,
   PRIMARY KEY (conversation_id, mid)
 );
+CREATE TABLE IF NOT EXISTS comments (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL,
+  comment_id TEXT NOT NULL,
+  post_id TEXT,
+  customer_id TEXT,
+  customer_name TEXT,
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'sending', 'public', 'done')),
+  messaged INTEGER NOT NULL DEFAULT 0,
+  private_text TEXT,
+  private_buttons TEXT NOT NULL DEFAULT '[]',
+  public_text TEXT,
+  problem TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  due_at INTEGER,
+  created_at INTEGER NOT NULL,
+  received_at INTEGER NOT NULL,
+  UNIQUE (platform, comment_id)
+);
+CREATE INDEX IF NOT EXISTS comments_account ON comments(account_id, id);
 CREATE TABLE IF NOT EXISTS secrets (
   name TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -95,6 +117,12 @@ export function openDb(file, journal = 'WAL') {
     ['documents', 'kind', "TEXT NOT NULL DEFAULT 'file'"], // file, link, or note (typed by the owner)
     ['accounts', 'password_hash', 'TEXT'], // Opens this business only.
     ['sessions', 'account_id', 'INTEGER'], // Empty for the owner, who sees every business.
+    ['messages', 'problem', 'TEXT'], // Why a reply was complicated. Empty when all went well.
+    ['accounts', 'comments_since', 'INTEGER'], // Comments from then on are answered. Empty when that is off.
+    ['accounts', 'comments_problem', 'TEXT'],
+    // Each platform has its own switch: empty is off, and a time is when it was switched on again.
+    ['accounts', 'facebook_from', 'INTEGER DEFAULT 0'],
+    ['accounts', 'instagram_from', 'INTEGER DEFAULT 0'],
     ['conversations', 'paused_until', 'INTEGER'], // When the assistant may answer again after a person replied.
   ]) {
     const exists = db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column);

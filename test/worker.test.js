@@ -204,3 +204,31 @@ test('a long chat gets a reply to every message', async () => {
     assert.equal(s.sent.length, i);
   }
 });
+
+test('the dashboard counts replies by day, week and month and tags the complicated ones', async () => {
+  let outcome = {};
+  const s = scene({ reply: () => outcome, send: () => { if (outcome.fail) throw new MetaError('no'); } });
+  s.clock.now = Date.UTC(2026, 11, 29, 20, 0); // 1:30 in the morning of the 30th in India.
+  const at = async (hours, mid, result = {}) => {
+    const present = s.clock.now;
+    s.clock.now -= hours * 3_600_000;
+    outcome = result;
+    s.say(mid, `question ${mid}`);
+    await s.worker.tick();
+    s.clock.now = present;
+  };
+  await at(24 * 40, 'old');
+  await at(24 * 20, 'month');
+  await at(24 * 3, 'week', { outcome: 'missing', reason: 'Price is not in the documents.' });
+  await at(2, 'yesterday');
+  await at(1, 'today', { fail: true });
+  await at(0.5, 'now');
+  const board = (period, only) => s.store.dashboard(s.account.id, 330, period, only);
+  assert.deepEqual(board('day', 'all').totals, { day: { replies: 2, complicated: 1 }, week: { replies: 4, complicated: 2 }, month: { replies: 5, complicated: 2 } });
+  assert.deepEqual(board('day', 'all').replies.map((r) => [r.question, Boolean(r.problem)]), [['question now', false], ['question today', true]]);
+  assert.deepEqual(board('month', 'complicated').replies.map((r) => r.question), ['question today', 'question week']);
+  assert.equal(board('week', 'complicated').replies[1].problem, 'Price is not in the documents.');
+  assert.equal(board('month', 'good').replies.length, 3);
+  const other = connectedAccount(s.store, { name: 'Other', page: 'P2' });
+  assert.equal(s.store.dashboard(other.id, 330, 'month', 'all').totals.month.replies, 0);
+});

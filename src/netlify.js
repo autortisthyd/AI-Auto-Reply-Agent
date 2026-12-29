@@ -69,11 +69,12 @@ export async function handleRequest(request, context) {
   return new Response([204, 304].includes(response.status) ? null : await response.arrayBuffer(), { status: response.status, headers: answer });
 }
 
-// Runs every ten minutes: finishes replies that were cut off, renews tokens and makes the daily copy.
+// Runs every five minutes: finishes replies that were cut off, looks for new Instagram comments and makes the daily copy.
 export async function upkeep() {
   if (settingsProblem(process.env)) return;
   const { store, worker } = await start();
   await store.flagInterruptedSends(Date.now() - 2 * 60_000);
+  await worker.lookUpComments();
   await worker.drain(1_000);
   await store.dailyCare();
 }

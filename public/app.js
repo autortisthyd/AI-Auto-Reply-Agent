@@ -1,7 +1,7 @@
 const root = document.querySelector('#app');
-const TABS = { documents: 'Documents', test: 'Test chat', inbox: 'Inbox', history: 'History', settings: 'Settings' };
+const TABS = { dashboard: 'Dashboard', documents: 'Documents', test: 'Test chat', inbox: 'Inbox', history: 'History', settings: 'Settings' };
 const PLATFORM = { facebook: 'Facebook', instagram: 'Instagram' };
-const EMPTY = { owner: false, accounts: [], accountId: null, tab: 'documents', chatId: null, flagged: false, tests: {}, saved: {}, chats: {}, days: {}, day: null };
+const EMPTY = { owner: false, accounts: [], accountId: null, tab: 'dashboard', chatId: null, flagged: false, tests: {}, saved: {}, chats: {}, days: {}, day: null, period: 'day', only: 'all', boards: {} };
 const state = structuredClone(EMPTY);
 let stopPolling = () => {};
 
@@ -168,7 +168,7 @@ function render() {
     return;
   }
   const { account } = data;
-  const view = { documents: documentsView, test: testView, inbox: inboxView, history: historyView, settings: settingsView }[state.tab](account, data);
+  const view = { dashboard: dashboardView, documents: documentsView, test: testView, inbox: inboxView, history: historyView, settings: settingsView }[state.tab](account, data);
   const toggle = h('input', { type: 'checkbox', role: 'switch', checked: Boolean(account.enabled), onchange: async () => {
     try {
       await api('PUT', here(), { ...account, enabled: toggle.checked });
@@ -176,12 +176,30 @@ function render() {
       await start();
     } catch (error) { toggle.checked = !toggle.checked; notify(error.message, true); }
   } });
+  // One small switch for each place, below the main one.
+  const small = (platform) => {
+    const connected = account.connections.some((c) => c.platform === platform);
+    const on = account[`${platform}_from`] !== null;
+    const input = h('input', { type: 'checkbox', role: 'switch', checked: connected && on, disabled: !connected, onchange: async () => {
+      try {
+        await api('PUT', here(`/platforms/${platform}`), { on: input.checked });
+        notify(`${PLATFORM[platform]} replies are ${input.checked ? 'on' : 'off'}.`);
+        await start();
+      } catch (error) { input.checked = !input.checked; notify(error.message, true); }
+    } });
+    return h('label', { className: 'switch small' }, input, PLATFORM[platform], !connected && h('span', { className: 'muted' }, '(not connected)'));
+  };
+  const places = h('div', { className: account.enabled ? 'places' : 'places off', role: 'group', 'aria-label': 'Where the assistant replies' },
+    small('facebook'), small('instagram'),
+    h('label', { className: 'switch small' }, h('input', { type: 'checkbox', role: 'switch', disabled: true }), 'Google reviews', h('span', { className: 'muted' }, '(coming soon)')),
+    !account.enabled && h('span', { className: 'muted small' }, 'The main switch is off, so nothing is answered.'));
   root.replaceChildren(h('div', { className: 'shell' }, sidebar(), h('main', { 'data-account': account.id }, [
     h('div', { className: 'head' }, h('h1', {}, account.name),
       h('label', { className: 'switch' }, toggle, account.enabled ? 'Automatic replies on' : 'Automatic replies off')),
+    places,
     h('div', { className: 'tabs', role: 'tablist' }, Object.entries(TABS).map(([key, label]) =>
       h('button', { role: 'tab', 'aria-selected': String(key === state.tab), onclick: open({ tab: key }) }, label))),
-    state.tab === 'documents' && setupGuide(account, data), view].filter(Boolean))));
+    ['dashboard', 'documents'].includes(state.tab) && setupGuide(account, data), view].filter(Boolean))));
   if (state.tab === 'inbox') pollInbox();
   root.querySelector('.chat')?.scrollTo(0, 1e6);
 }
@@ -471,6 +489,51 @@ function pollInbox() {
 // History: what was said on each day
 const dayName = (day) => new Date(`${day}T00:00`).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
 const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+// How the assistant is doing: totals first, then every reply with a green or red tag that opens to show the chat.
+const PERIOD = { day: 'Today', week: 'Last 7 days', month: 'Last 30 days' };
+const ONLY = { all: 'All', complicated: 'Complicated', good: 'Good' };
+function dashboardView(account) {
+  const box = h('div', { className: 'stack' });
+  const key = () => `${account.id} ${state.period} ${state.only}`;
+  const show = (change) => () => { Object.assign(state, change); draw(); read(new Event('open')); };
+  const draw = () => {
+    const known = state.boards[key()];
+    const totals = known?.totals ?? state.totals?.[account.id];
+    const cards = h('div', { className: 'totals' }, Object.entries(PERIOD).map(([period, label]) => {
+      const t = totals?.[period];
+      return h('button', { className: 'total', 'aria-pressed': String(state.period === period), onclick: show({ period }) },
+        h('span', { className: 'muted' }, label), h('strong', {}, t ? String(t.replies) : '…'), h('span', { className: 'small' }, t?.replies === 1 ? 'reply' : 'replies'),
+        t && h('span', { className: 'row' }, h('span', { className: 'tag good' }, `${t.replies - t.complicated} good`),
+          h('span', { className: t.complicated ? 'tag bad' : 'tag' }, `${t.complicated} complicated`)));
+    }));
+    const list = !known ? h('p', { className: 'empty' }, 'Loading…')
+      : !known.replies.length ? h('p', { className: 'empty' }, state.only === 'complicated' ? 'Nothing complicated. All good.' : 'No replies yet.')
+        : h('div', {}, known.replies.map((r) => h('details', { className: 'reply' },
+          h('summary', {}, h('span', { className: r.problem ? 'tag bad' : 'tag good' }, r.problem ? 'Complicated' : 'Good'),
+            h('strong', {}, r.customer_name || 'Customer'), h('span', { className: 'line' }, r.question || r.text),
+            h('span', { className: 'when' }, `${PLATFORM[r.platform]}, ${time(r.created_at)}`)),
+          h('div', { className: 'talk' }, r.problem && h('p', { className: 'warning small' }, r.problem),
+            r.question && bubble({ author: 'customer', text: r.question, created_at: r.created_at, status: 'done', sources: [], buttons: [] }),
+            bubble({ author: 'ai', text: r.text, created_at: r.created_at, status: 'done', sources: [], buttons: [] }),
+            r.conversation_id && h('div', {}, h('button', { onclick: open({ tab: 'inbox', chatId: r.conversation_id }) }, 'Open in Inbox'))))),
+        known.replies.length === 200 && h('p', { className: 'muted small' }, 'Showing the newest 200.'));
+    box.replaceChildren(cards, h('section', { className: 'panel' },
+      h('div', { className: 'row between' }, h('h2', {}, `Replies, ${PERIOD[state.period].toLowerCase()}`),
+        h('div', { className: 'row' }, Object.entries(ONLY).map(([only, label]) =>
+          h('button', { 'aria-pressed': String(state.only === only), onclick: show({ only }) }, label)))), list));
+  };
+  const read = action(async () => {
+    const wanted = key();
+    const board = await api('GET', `/accounts/${account.id}/dashboard?period=${state.period}&only=${state.only}&offset=${-new Date().getTimezoneOffset()}`);
+    state.boards[wanted] = board;
+    (state.totals ??= {})[account.id] = board.totals;
+    if (wanted === key()) draw();
+  });
+  draw();
+  read(new Event('open'));
+  return box;
+}
+
 function historyView(account) {
   const list = h('div', { className: 'people' });
   const chats = h('section', { className: 'panel' });
@@ -507,6 +570,36 @@ function historyView(account) {
 }
 
 // Settings
+// Replies under posts, with the latest ones so the owner can see they work.
+function commentsPanel(account) {
+  const on = account.comments_since !== null;
+  const latest = h('div', {});
+  if (on) api('GET', here('/comments')).then((comments) => latest.replaceChildren(comments.length
+    ? h('details', {}, h('summary', {}, `Latest comments (${comments.length})`), h('ul', { className: 'list' }, comments.map((c) => h('li', {}, h('div', {},
+      h('strong', {}, c.customer_name || 'Customer'), h('span', { className: 'muted small' }, ` ${PLATFORM[c.platform]}, ${time(c.created_at)}`),
+      h('div', {}, c.text || 'Deleted'),
+      c.public_text && h('div', { className: 'small' }, `Reply: ${c.public_text}`),
+      c.private_text && Boolean(c.messaged) && h('div', { className: 'small' }, `DM: ${c.private_text}`),
+      c.problem && h('div', { className: 'warning small' }, c.problem),
+      c.status !== 'done' && h('div', { className: 'muted small' }, 'Replying…'))))))
+    : h('p', { className: 'muted small' }, 'New comments will appear here.')), () => {});
+  const change = action(async () => {
+    const { problems } = await api('PUT', here('/comments'), { on: !on });
+    await start();
+    if (!problems.length) { notify(on ? 'Comment replies are off.' : 'Comment replies are on.'); return; }
+    dialog('Meta needs one more permission', h('div', {}, h('p', {}, 'Comment replies are on, but Meta did not accept this yet:'),
+      ...problems.map((p) => h('p', { className: 'warning small' }, p))), 'OK', async () => {});
+  });
+  return h('section', { className: 'panel' },
+    h('div', { className: 'row between' },
+      h('div', {}, h('h2', {}, 'Comment replies'), h('p', { className: 'muted small' }, on
+        ? 'On. Every new comment on your posts and videos gets a short reply, and the details go in a DM.'
+        : 'Off. When on, every new comment on your posts and videos gets a short reply, and the details go in a DM.')),
+      h('button', { className: on ? '' : 'primary', onclick: change }, on ? 'Turn off' : 'Turn on')),
+    on && account.comments_problem && h('p', { className: 'warning small' }, account.comments_problem),
+    latest);
+}
+
 function settingsView(account, { ai }) {
   const { webhook, owner } = state;
   const name = h('input', { required: true, maxLength: 100, value: account.name });
@@ -542,6 +635,7 @@ function settingsView(account, { ai }) {
           ? `Connected to ${ai.label} (${ai.model}). It is saved, so you never need to add it again.`
           : 'The assistant needs this to write replies. You add it only once.')),
         h('button', { className: ai.label ? '' : 'primary', onclick: () => addAiKey(account) }, ai.label ? 'Change key' : 'Add key'))),
+    commentsPanel(account),
     owner && h('section', { className: 'panel' },
       h('div', { className: 'row between' },
         h('div', {}, h('h2', {}, 'Password for this business'), h('p', { className: 'muted small' }, account.has_password
