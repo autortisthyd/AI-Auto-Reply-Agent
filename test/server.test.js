@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test, { after, before } from 'node:test';
+import { createGoogle } from '../src/google.js';
 import { hashPassword } from '../src/secrets.js';
 import { createApp } from '../src/server.js';
 import { createWorker } from '../src/worker.js';
@@ -32,7 +33,7 @@ let base;
 let cookie = '';
 
 before(async () => {
-  server = createApp({ store, ai, agent, meta, worker, config, readPage, log: quiet }).listen(0, '127.0.0.1');
+  server = createApp({ store, google: createGoogle({ store, baseUrl: 'http://localhost' }), ai, agent, meta, worker, config, readPage, log: quiet }).listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -42,7 +43,7 @@ async function api(method, path, body, headers = {}) {
   const file = body instanceof Blob;
   const response = await fetch(`${base}/api${path}`, {
     method, body: file ? body : body && JSON.stringify(body),
-    headers: { cookie, 'x-requested-with': 'portal', ...(body && { 'content-type': file ? 'application/octet-stream' : 'application/json' }), ...headers },
+    headers: { cookie, 'x-requested-with': 'portal', 'x-password': 'a-test-password', ...(body && { 'content-type': file ? 'application/octet-stream' : 'application/json' }), ...headers },
   });
   return { status: response.status, data: await response.json(), cookie: response.headers.get('set-cookie') };
 }
@@ -248,6 +249,26 @@ test('each password opens its own business, with only its own daily history', as
   } finally { cookie = owner; }
   const { data: days } = await api('GET', `/accounts/${one.id}/history?offset=330`);
   assert.deepEqual(days.map((d) => [d.day, d.customers, d.received, d.assistant]), [['2026-01-02', 1, 1, 0], ['2026-01-01', 1, 1, 0]]);
+});
+
+test('settings change only with the password, and the switches without it', async () => {
+  const { data: shop } = await api('POST', '/accounts', { name: 'Guarded', password: 'seven77' });
+  assert.equal((await api('POST', '/accounts', { name: 'Short', password: 'six666' })).status, 400);
+  const path = `/accounts/${shop.id}`;
+  const guarded = [['PUT', path, { ...shop, phone: '+919876543210' }], ['PUT', `${path}/comments`, { on: false }], ['PUT', `${path}/ai`, { service: 'gemini', key: 'top-secret' }],
+    ['POST', `${path}/connections`, { platform: 'facebook', token: 'x' }], ['DELETE', `${path}/connections/facebook`], ['PUT', `${path}/password`, { password: 'another-one' }],
+    ['PUT', '/meta-secrets', { metaAppSecret: 'ab12'.repeat(8) }], ['POST', '/password-check'], ['DELETE', path]];
+  for (const [method, url, body] of guarded) assert.equal((await api(method, url, body, { 'x-password': '' })).status, 428, `${method} ${url}`);
+  assert.equal((await api('PUT', path, { ...shop, tone: 'Rude' }, { 'x-password': 'wrong' })).status, 428);
+  assert.equal((await api('PUT', path, { ...shop, tone: 'Rude' }, { 'x-password': '%' })).status, 428);
+  assert.equal((await api('PUT', path, { ...shop, enabled: false }, { 'x-password': '' })).data.enabled, 0);
+  assert.equal((await api('PUT', `${path}/platforms/facebook`, { on: false }, { 'x-password': '' })).status, 200);
+  // A business uses its own password; another business's does not work.
+  await api('POST', '/accounts', { name: 'Neighbour', password: 'next-door' });
+  const own = { cookie: (await api('POST', '/login', { password: 'seven77' })).cookie.split(';')[0] };
+  assert.equal((await api('PUT', path, { ...shop, tone: 'Kind' }, { ...own, 'x-password': 'next-door' })).status, 428);
+  assert.equal((await api('PUT', path, { ...shop, tone: 'Kind' }, { ...own, 'x-password': 'seven77' })).data.tone, 'Kind');
+  assert.equal((await api('DELETE', path)).status, 200);
 });
 
 test('repeated wrong passwords are blocked', async () => {

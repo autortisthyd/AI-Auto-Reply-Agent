@@ -57,7 +57,7 @@ const callPage = ({ name, phone, whatsapp }) => `<!doctype html>
 </body>
 </html>`;
 
-export function createApp({ store, ai, agent, meta, worker, config, readPage = readWebPage, log = console }) {
+export function createApp({ store, ai, agent, meta, google, worker, config, readPage = readWebPage, log = console }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 'loopback');
@@ -77,6 +77,14 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     metaAppSecret: config.metaAppSecret,
     instagramAppSecret: config.instagramAppSecret,
     ...JSON.parse(await store.getSecret('meta') ?? '{}'),
+  });
+
+  // Google sends people back here. The login cookie is not sent along from another site,
+  // so this page moves on by itself to an address where it is.
+  app.get('/google/callback', (req, res) => {
+    const query = new URLSearchParams();
+    for (const name of ['code', 'state', 'error']) if (typeof req.query[name] === 'string') query.set(name, req.query[name]);
+    res.set('Cache-Control', 'no-store').type('html').send(`<!doctype html><meta http-equiv="refresh" content="0;url=/api/google/finish?${escapeHtml(query.toString())}"><title>Connecting</title><p>Connecting Google...`);
   });
 
   // Meta webhook
@@ -188,6 +196,22 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     if (req.onlyAccount !== null) fail(403, 'Only the owner can do this.');
     next();
   };
+  // Settings are changed only by someone who types the password again, not by whoever finds the portal open.
+  // Wrong tries count together with wrong logins. 428 tells the page to ask for it.
+  const passwordAgain = async (req, res, next) => {
+    let typed = '';
+    try { typed = decodeURIComponent(req.get('x-password') ?? ''); } catch { /* treated as wrong */ }
+    if (!typed) fail(428, 'Enter your password to change this.');
+    const since = Date.now() - LOGIN_WINDOW;
+    if (await store.loginFailures(req.ip, since) >= MAX_LOGIN_FAILURES) fail(429, 'Too many attempts. Try again in 15 minutes.');
+    const who = whoseIs(typed, (await store.accountPasswords()).filter(({ id }) => id === req.onlyAccount));
+    if (who === undefined) {
+      await store.addLoginFailure(req.ip, since);
+      fail(428, 'Wrong password. Try again.');
+    }
+    await next();
+  };
+  api.post('/password-check', passwordAgain, (req, res) => res.json({ ok: true }));
   const shown = ({ password_hash: hash, ...account }) => ({ ...account, has_password: Boolean(hash) });
 
   // Everything the portal shows for one business, in one request, so changing tabs needs no waiting.
@@ -208,6 +232,7 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
         account: { ...account, connections }, conversations,
         documents: await store.listDocuments(account.id),
         ai: await ai.status(account.id) ?? {},
+        google: await google.status(account.id),
       }),
       ...(owner && { webhook: {
         callbackUrl: `${config.baseUrl}/webhooks/meta`,
@@ -218,7 +243,7 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     });
   });
   // Like the AI key, these are never sent back to the browser. An empty box keeps the saved one.
-  api.put('/meta-secrets', ownerOnly, async (req, res) => {
+  api.put('/meta-secrets', ownerOnly, passwordAgain, async (req, res) => {
     const typed = {};
     for (const name of ['metaAppSecret', 'instagramAppSecret']) {
       const value = String(req.body?.[name] ?? '').trim();
@@ -230,9 +255,32 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     res.json({ ok: true });
   });
 
+  api.put('/google-app', ownerOnly, passwordAgain, async (req, res) => {
+    const clientId = requireText(req.body?.clientId, 'Client ID', 300);
+    const clientSecret = requireText(req.body?.clientSecret, 'Client secret', 300);
+    if (!/^[\w-]+\.apps\.googleusercontent\.com$/.test(clientId)) fail(400, 'The client ID ends with .apps.googleusercontent.com. Copy it again.');
+    await store.setSecret('google', JSON.stringify({ clientId, clientSecret }));
+    res.json({ ok: true });
+  });
+  api.get('/google/finish', async (req, res) => {
+    const name = `google-state:${req.sessionHash}`;
+    const wanted = JSON.parse(await store.getSecret(name) ?? 'null');
+    await store.deleteSecret(name);
+    const { state, code, error } = req.query;
+    if (!wanted || typeof state !== 'string' || state !== wanted.state || wanted.until < Date.now()) return res.redirect('/?google=again');
+    if (error || typeof code !== 'string') return res.redirect('/?google=refused');
+    try {
+      await google.finishSignIn(wanted.accountId, code);
+      res.redirect(`/?google=${wanted.accountId}`);
+    } catch (problem) {
+      log.error(`Google sign-in: ${problem.message}`);
+      res.redirect('/?google=refused');
+    }
+  });
+
   // A password must open one business only, so two can never share one.
   async function newPassword(password, accountId) {
-    if (typeof password !== 'string' || password.length < 12) fail(400, 'Use at least 12 characters for the password.');
+    if (typeof password !== 'string' || password.length < 7) fail(400, 'Use at least 7 characters for the password.');
     const owner = whoseIs(password, (await store.accountPasswords()).filter((p) => p.id !== accountId));
     if (owner !== undefined) fail(409, 'This password is already used. Choose a different one.');
     return hashPassword(password);
@@ -261,29 +309,34 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     const body = req.body ?? {};
     const instructions = typeof body.instructions === 'string' ? body.instructions.trim() : '';
     if (instructions.length > 4000) fail(400, 'Extra guidance is too long (maximum 4000 characters).');
-    res.json(shown(await store.updateAccount(req.account.id, {
+    const changed = {
       name: requireText(body.name, 'Business name', 100),
       tone: requireText(body.tone, 'Tone', 200),
       instructions,
-      enabled: Boolean(body.enabled),
       phone: phoneNumber(body.phone, 'Phone number'),
       whatsapp: phoneNumber(body.whatsapp, 'WhatsApp number'),
       map_url: webLink(body.map_url, 'Google Maps link'),
       website: webLink(body.website, 'Website'),
       assistant_name: String(body.assistant_name ?? '').replace(/\s+/g, ' ').trim().slice(0, 40),
-    })));
+      booking_text: String(body.booking_text ?? req.account.booking_text).trim().slice(0, 200) || 'Hi, I need an appointment.',
+    };
+    const save = async () => res.json(shown(await store.updateAccount(req.account.id, { ...changed, enabled: Boolean(body.enabled) })));
+    // The main switch is saved here too, and turning it on or off needs no password.
+    if (Object.entries(changed).every(([field, value]) => value === req.account[field])) await save();
+    else await passwordAgain(req, res, save);
   });
   account.put('/platforms/:platform', async (req, res) => {
-    if (!['facebook', 'instagram'].includes(req.params.platform)) fail(400, 'Choose Facebook or Instagram.');
+    if (!['facebook', 'instagram', 'google'].includes(req.params.platform)) fail(400, 'Choose Facebook, Instagram or Google.');
+    if (req.params.platform === 'google' && req.body?.on && !(await google.status(req.account.id)).title) fail(400, 'Connect Google first.');
     if (typeof req.body?.on !== 'boolean') fail(400, 'Choose on or off.');
     res.json(shown(await store.setPlatform(req.account.id, req.params.platform, req.body.on)));
   });
-  account.put('/password', ownerOnly, async (req, res) => {
+  account.put('/password', ownerOnly, passwordAgain, async (req, res) => {
     await store.setAccountPassword(req.account.id, await newPassword(req.body?.password, req.account.id));
     res.json({ ok: true });
   });
   // The key itself is never sent back to the browser.
-  account.put('/ai', async (req, res) => {
+  account.put('/ai', passwordAgain, async (req, res) => {
     const key = requireText(req.body?.key, 'Key', 500);
     const everyone = req.body.everyone === true;
     if (everyone && req.onlyAccount !== null) fail(403, 'Only the owner can do this.');
@@ -301,8 +354,30 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     if (everyone) await store.deleteSecret(`ai:${req.account.id}`);
     res.json(await ai.status(req.account.id));
   });
-  account.delete('/', ownerOnly, async (req, res) => {
+  account.delete('/', ownerOnly, passwordAgain, async (req, res) => {
     await store.deleteAccount(req.account.id);
+    res.json({ ok: true });
+  });
+
+  // Google reviews
+  account.post('/google/start', passwordAgain, async (req, res) => {
+    const state = randomToken();
+    const url = await google.signInUrl(state);
+    await store.setSecret(`google-state:${req.sessionHash}`, JSON.stringify({ state, accountId: req.account.id, until: Date.now() + 15 * 60_000 }));
+    res.json({ url });
+  });
+  account.get('/google/locations', async (req, res) => res.json(await google.locations(req.account.id)));
+  // Part of connecting, so it works once. Choosing another profile later means connecting again.
+  account.put('/google/location', async (req, res) => {
+    if ((await google.status(req.account.id)).title) fail(409, 'A profile is already connected. Disconnect it first.');
+    const chosen = (await google.locations(req.account.id)).find((l) => l.name === req.body?.name) ?? fail(400, 'Choose a profile.');
+    await google.chooseLocation(req.account.id, chosen);
+    res.json({ title: chosen.title });
+  });
+  account.delete('/google', passwordAgain, async (req, res) => {
+    await store.setPlatform(req.account.id, 'google', false);
+    await store.setGoogleProblem(req.account.id, null);
+    await google.disconnect(req.account.id);
     res.json({ ok: true });
   });
 
@@ -366,7 +441,7 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
 
   // Test chat: nothing is stored or sent to Meta.
   account.post('/test-chat', async (req, res) => {
-    if (!await ai.status(req.account.id)) fail(503, 'Add your AI key in Settings first.');
+    if (!await ai.status(req.account.id)) fail(503, 'Add your AI key under Connections first.');
     const history = Array.isArray(req.body?.history) ? req.body.history.slice(-30) : [];
     const valid = history.every((m) => ['customer', 'ai'].includes(m?.author) && typeof m.text === 'string' && m.text.trim());
     if (!valid || history.at(-1)?.author !== 'customer') fail(400, 'Type a message first.');
@@ -379,7 +454,7 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
       }));
     } catch (error) {
       log.error(`Test chat: ${error.message}`);
-      fail(502, error.kind === 'key' ? 'The AI key was not accepted. Replace it in Settings.'
+      fail(502, error.kind === 'key' ? 'The AI key was not accepted. Replace it under Connections.'
         : error.kind === 'limit' ? 'The AI limit is used up for now. Wait a minute and try again. If it still fails, the daily limit is used up.'
           : error.kind === 'busy' ? 'Google\'s AI is very busy right now. Please try again in a minute.'
             : 'The AI could not reply just now. Please try again.');
@@ -387,7 +462,7 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
   });
 
   // Facebook and Instagram
-  account.post('/connections', async (req, res) => {
+  account.post('/connections', passwordAgain, async (req, res) => {
     const { platform } = req.body ?? {};
     if (!['facebook', 'instagram'].includes(platform)) fail(400, 'Choose Facebook or Instagram.');
     const details = await meta.connect(platform, requireText(req.body.token, 'Access token', 2000), { appSecret: (await metaSecrets()).metaAppSecret });
@@ -400,7 +475,7 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
   });
   // Replies to comments. Meta is asked first, so the owner sees straight away if a permission is missing.
   account.get('/comments', async (req, res) => res.json(await store.listComments(req.account.id)));
-  account.put('/comments', async (req, res) => {
+  account.put('/comments', passwordAgain, async (req, res) => {
     const on = req.body?.on === true;
     const problems = [];
     if (on) {
@@ -414,7 +489,7 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     await store.setComments(req.account.id, on);
     res.json({ on, problems });
   });
-  account.delete('/connections/:platform', async (req, res) => {
+  account.delete('/connections/:platform', passwordAgain, async (req, res) => {
     if (!await store.deleteConnection(req.account.id, req.params.platform)) fail(404, 'Not connected.');
     res.json({ ok: true });
   });
@@ -422,8 +497,13 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
   // Inbox
   const findConversation = async (req) =>
     await store.getConversation(req.account.id, Number(req.params.id)) ?? fail(404, 'Conversation not found.');
-  account.get('/conversations', async (req, res) =>
-    res.json(await store.listConversations(req.account.id, req.query.flagged === '1')));
+  account.get('/conversations', async (req, res) => {
+    const { day } = req.query;
+    const range = day ? await store.range(offsetOf(req), realDay(day)) : undefined;
+    res.json(await store.listConversations(req.account.id, req.query.flagged === '1', range));
+  });
+  account.get('/counts/:day', async (req, res) =>
+    res.json(await store.counts(req.account.id, await store.range(offsetOf(req), realDay(req.params.day)))));
   account.get('/conversations/:id', async (req, res) => {
     const conversation = await findConversation(req);
     res.json({ ...conversation, messages: await store.messages(conversation.id) });
@@ -433,10 +513,25 @@ export function createApp({ store, ai, agent, meta, worker, config, readPage = r
     const offset = Number(req.query.offset ?? 0);
     return Number.isInteger(offset) && Math.abs(offset) <= 900 ? offset : fail(400, 'Unknown time zone.');
   };
+  const realDay = (day) => (/^\d{4}-\d{2}-\d{2}$/.test(day) && !Number.isNaN(Date.parse(`${day}T00:00:00Z`)) ? day : fail(400, 'Unknown day.'));
   account.get('/dashboard', async (req, res) => {
     const { period = 'day', only = 'all' } = req.query;
-    if (!['day', 'week', 'month'].includes(period) || !['all', 'complicated', 'good'].includes(only)) fail(400, 'Unknown view.');
+    if (!['all', 'complicated', 'good'].includes(only)) fail(400, 'Unknown view.');
+    if (!['day', 'week', 'month'].includes(period)) realDay(period);
     res.json(await store.dashboard(req.account.id, offsetOf(req), period, only));
+  });
+  account.post('/dashboard/person', async (req, res) => {
+    const { id, source, needs } = req.body ?? {};
+    if (!Number.isInteger(id) || !['chat', 'comment', 'review'].includes(source) || typeof needs !== 'boolean') fail(400, 'Choose a reply.');
+    if (!await store.setNeedsPerson(req.account.id, { id, source }, needs)) fail(404, 'Reply not found.');
+    res.json({ ok: true });
+  });
+  account.post('/dashboard/delete', async (req, res) => {
+    const { entries } = req.body ?? {};
+    const valid = Array.isArray(entries) && entries.length > 0 && entries.length <= 200
+      && entries.every((e) => Number.isInteger(e?.id) && ['chat', 'comment', 'review'].includes(e.source));
+    if (!valid) fail(400, 'Choose what to delete.');
+    res.json({ deleted: await store.hideReplies(req.account.id, entries) });
   });
   account.get('/history', async (req, res) => res.json(await store.listDays(req.account.id, offsetOf(req))));
   account.get('/history/:day', async (req, res) => {

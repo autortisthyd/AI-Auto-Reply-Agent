@@ -7,7 +7,7 @@ Enter keys and tokens only in the setup command and the portal. Never paste them
 1. In the project folder run `npm install`, then `npm run setup`. Choose a portal password and press Enter to skip the Meta secrets.
 2. Get an AI key: free from [Google AI Studio](https://aistudio.google.com/apikey), or paid from the [Claude Console](https://platform.claude.com).
 3. Run `npm start` and open http://localhost:3000.
-4. Add your business. In **Settings**, choose **Add key** and paste the AI key.
+4. Add your business. Under **Connections** at the top right, choose **Add key** and paste the AI key.
 5. Upload the business's documents and ask questions in **Test chat**. Try prices, warranty, a product you do not sell, and a complaint.
 
 ## 2. Put it online
@@ -50,8 +50,8 @@ After changing settings with `npm run setup`, run `sudo systemctl restart reply-
 One Meta app serves every business in the portal. Meta moves its menus around, so names may differ slightly.
 
 1. At [developers.facebook.com](https://developers.facebook.com/apps), create a **Business** app and add **Messenger** and **Instagram** (API setup with Unified login).
-2. Copy the app secret from **App settings > Basic**. In the portal, open **Settings > Add app secrets** and paste it as the Facebook app secret.
-3. In the portal, open **Settings > Webhook details**. Enter that callback URL and verify token in the webhook section of both Messenger and Instagram.
+2. Copy the app secret from **App settings > Basic**. In the portal, open **Connections > Facebook and Instagram secret keys** and paste it as the Facebook app secret.
+3. In the portal, open **Connections > Webhook details**. Enter that callback URL and verify token in the webhook section of both Messenger and Instagram.
 4. Subscribe Messenger to `messages` and `message_echoes`, and Instagram to `messages`. For comment replies, also subscribe the Page to `feed` and Instagram to `comments`.
 
 ## 4. Connect a business
@@ -61,7 +61,18 @@ One Meta app serves every business in the portal. Meta moves its menus around, s
 
 For comment replies, the Facebook token also needs `pages_read_engagement`, `pages_read_user_content` and `pages_manage_engagement`, and the Instagram one needs `instagram_manage_comments`. Then switch on **Settings > Comment replies**.
 
-Paste each token in that business's **Settings** in the portal. Then switch on **Automatic replies**.
+Paste each token in the portal under that business's **Connections**. Then switch on **Automatic replies**.
+
+- **Google reviews:** Google must approve you first. The business profile has to be verified and active for 60 days, with a website on it.
+  1. Create a project at [console.cloud.google.com](https://console.cloud.google.com) and note its project number. Send Google's [access form](https://support.google.com/business/contact/api_default), choosing **Application for Basic API Access**, from an email that owns or manages the profile. Google answers within 14 days.
+  2. Once approved, enable **Business Profile Reviews API** and **My Business Business Information API** in that project.
+  3. Set up the sign-in screen and set it to **In production**. While it says **Testing**, Google ends the connection every 7 days.
+  4. Under **Credentials**, create an OAuth client of type **Web application**. Its redirect address is shown in the portal under **Connections > Google reviews**.
+  5. Paste the client ID and secret there, choose **Connect**, sign in and choose the profile. Then switch on **Google reviews** at the top.
+
+  Reviews are looked up every five minutes. Only those written after the switch was turned on are answered, and copies are removed after 30 days, as Google requires.
+
+- **Abusive messages:** the customer gets one polite warning with your WhatsApp number, then no automatic replies for 24 hours. The chat is marked for your team, and **Allow replies again** in the Inbox ends it early. Complaints are not treated as abuse.
 
 ## 5. Go live
 
@@ -74,6 +85,8 @@ The portal has public pages for Meta's app details: `/privacy`, `/terms` and `/d
 ## How it behaves
 
 - It replies about one second after a customer stops typing, plus the time the AI takes.
+- Entries deleted on the **Dashboard** disappear only from there and from its totals. The chats stay in the inbox.
+- Every change in **Settings** or **Connections** asks for the password again. Deleting a business asks once more after that. The switches at the top do not.
 - The main switch turns every reply on or off. The small ones below it do the same for Facebook or Instagram alone, for messages and comments. Whatever arrives while a switch is off stays in the inbox and is not answered later.
 - If the documents do not cover a question, it says your team will follow up and marks the chat **Needs you**.
 - Complaints, refunds and requests for a person are marked **Needs you**. The assistant keeps replying.

@@ -1,7 +1,7 @@
 const root = document.querySelector('#app');
 const TABS = { dashboard: 'Dashboard', documents: 'Documents', test: 'Test chat', inbox: 'Inbox', history: 'History', settings: 'Settings' };
-const PLATFORM = { facebook: 'Facebook', instagram: 'Instagram' };
-const EMPTY = { owner: false, accounts: [], accountId: null, tab: 'dashboard', chatId: null, flagged: false, tests: {}, saved: {}, chats: {}, days: {}, day: null, period: 'day', only: 'all', boards: {} };
+const PLATFORM = { facebook: 'Facebook', instagram: 'Instagram', google: 'Google reviews' };
+const EMPTY = { owner: false, accounts: [], accountId: null, tab: 'dashboard', chatId: null, flagged: false, inboxDay: null, tests: {}, saved: {}, chats: {}, days: {}, day: null, period: 'day', only: 'all', boards: {} };
 const state = structuredClone(EMPTY);
 let stopPolling = () => {};
 
@@ -17,6 +17,29 @@ function h(tag, props = {}, ...children) {
   return element;
 }
 
+// A small sign of where something came from.
+const LOGO = {
+  google: ['#4285f4', 'M12 2a10 10 0 1 0 9.8 12h.2v-3.8H12.2V14h5.3A5.8 5.8 0 1 1 16 7.8l2.8-2.8A10 10 0 0 0 12 2z'],
+  facebook: ['#1877f2', 'M12 2a10 10 0 0 0-1.6 19.9v-7H7.9V12h2.5V9.8c0-2.5 1.5-3.9 3.8-3.9 1.1 0 2.2.2 2.2.2v2.5h-1.3c-1.2 0-1.6.8-1.6 1.6V12h2.8l-.5 2.9h-2.3v7A10 10 0 0 0 12 2z'],
+  instagram: ['#d62976', 'M7.5 2h9A5.5 5.5 0 0 1 22 7.5v9a5.5 5.5 0 0 1-5.5 5.5h-9A5.5 5.5 0 0 1 2 16.5v-9A5.5 5.5 0 0 1 7.5 2zm0 2A3.5 3.5 0 0 0 4 7.5v9A3.5 3.5 0 0 0 7.5 20h9a3.5 3.5 0 0 0 3.5-3.5v-9A3.5 3.5 0 0 0 16.5 4zM12 7a5 5 0 1 1 0 10 5 5 0 0 1 0-10zm0 2a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm5.2-3.4a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4z'],
+};
+function logo(platform) {
+  const [fill, d] = LOGO[platform];
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', class: 'logo', role: 'img', 'aria-label': PLATFORM[platform] })) svg.setAttribute(k, v);
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  for (const [k, v] of Object.entries({ d, fill, 'fill-rule': 'evenodd' })) path.setAttribute(k, v);
+  svg.append(path);
+  return svg;
+}
+const zoneOffset = () => -new Date().getTimezoneOffset();
+// A date box. Emptying it goes back to showing everything.
+function dayPicker(value, onpick) {
+  return h('label', { className: 'pick' }, 'Date', h('input', { type: 'date', value: value ?? '', max: new Date().toLocaleDateString('en-CA'), onchange: (e) => onpick(e.target.value || null) }));
+}
+const stars = (n) => h('span', { className: 'stars', 'aria-label': `${n} of 5 stars` }, '★'.repeat(n) + '☆'.repeat(5 - n));
+const countLine = (c) => `${c.reviews ? `${count(c.reviews, 'review')}, ` : ''}${count(c.comments, 'comment')}, ${count(c.messages, 'message')}, ${count(c.replies, 'reply', 'replies')}`;
+
 let noticeTimer;
 function notify(text, bad = false) {
   const notice = document.querySelector('#notice');
@@ -26,13 +49,13 @@ function notify(text, bad = false) {
   noticeTimer = setTimeout(() => { notice.className = ''; }, bad ? 7000 : 3000);
 }
 
-async function api(method, path, body) {
+async function api(method, path, body, password) {
   const file = body instanceof Blob;
   let response;
   try {
     response = await fetch(`/api${path}`, {
       method,
-      headers: { 'x-requested-with': 'portal', ...(body && { 'content-type': file ? 'application/octet-stream' : 'application/json' }) },
+      headers: { 'x-requested-with': 'portal', ...(password && { 'x-password': encodeURIComponent(password) }), ...(body && { 'content-type': file ? 'application/octet-stream' : 'application/json' }) },
       body: file ? body : body && JSON.stringify(body),
     });
   } catch {
@@ -40,7 +63,9 @@ async function api(method, path, body) {
   }
   const data = await response.json().catch(() => ({}));
   if (response.status === 401 && path !== '/login') { showLogin(); throw new Error('Please log in again.'); }
-  if (!response.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
+  // Changing a setting needs the password again.
+  if (response.status === 428 && !password) return api(method, path, body, await passwordAgain());
+  if (!response.ok) throw Object.assign(new Error(data.error || 'Something went wrong. Please try again.'), { wrongPassword: response.status === 428 });
   return data;
 }
 
@@ -65,6 +90,28 @@ function dialog(title, content, confirmLabel, onConfirm, danger = false) {
         onConfirm && h('button', { className: danger ? 'danger' : 'primary' }, confirmLabel))));
   document.body.append(box);
   box.showModal();
+  return box;
+}
+
+// Asks for the password until it is right, and stops everything if the box is closed.
+async function passwordAgain(why = 'Settings are changed only with the password you log in with.') {
+  for (let problem = ''; ;) {
+    const typed = await new Promise((resolve, reject) => {
+      let given = null;
+      const input = h('input', { type: 'password', required: true, autocomplete: 'new-password' });
+      const box = dialog('Enter your password', h('div', { className: 'stack' }, h('p', { className: 'muted' }, why),
+        field('Password', input), problem && h('p', { className: 'warning small', role: 'alert' }, problem)), 'Continue', async () => { given = input.value; });
+      box.addEventListener('close', () => (given === null ? reject(new Error('Nothing was changed.')) : resolve(given)));
+      input.focus();
+    });
+    try {
+      await api('POST', '/password-check', undefined, typed);
+      return typed;
+    } catch (error) {
+      if (!error.wrongPassword) throw error;
+      problem = error.message;
+    }
+  }
 }
 
 function showLogin() {
@@ -99,11 +146,11 @@ async function start() {
 
 // A password box that can fill itself with a strong one. It is shown, so it can be written down.
 function passwordField(label, help) {
-  const input = h('input', { type: 'password', required: true, minLength: 12, maxLength: 200, autocomplete: 'new-password' });
+  const input = h('input', { type: 'password', required: true, minLength: 7, maxLength: 200, autocomplete: 'new-password' });
   const make = h('button', { type: 'button', onclick: () => {
     const letters = 'abcdefghjkmnpqrstuvwxyz23456789';
     const pick = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => letters[n % letters.length]).join('');
-    input.value = [pick(), pick(), pick(), pick()].join('-');
+    input.value = [pick(), pick()].join('-');
     input.type = 'text';
     notify('Write this password down before you save.');
   } }, 'Make a password for me');
@@ -112,7 +159,7 @@ function passwordField(label, help) {
 
 function addAccount() {
   const name = h('input', { required: true, maxLength: 100 });
-  const { input: password, box } = passwordField('Password for this business', 'At least 12 characters. Logging in with it opens only this business.');
+  const { input: password, box } = passwordField('Password for this business', 'At least 7 characters. Logging in with it opens only this business.');
   dialog('Add a business', h('div', { className: 'stack' }, field('Business name', name), box), 'Add business', async () => {
     const account = await api('POST', '/accounts', { name: name.value, password: password.value });
     Object.assign(state, { accountId: account.id, tab: 'documents', chatId: null, day: null });
@@ -121,7 +168,7 @@ function addAccount() {
 }
 
 function setPassword(account) {
-  const { input: password, box } = passwordField('New password', 'At least 12 characters. Anyone logged in with the old one is logged out.');
+  const { input: password, box } = passwordField('New password', 'At least 7 characters. Anyone logged in with the old one is logged out.');
   dialog(`Password for ${account.name}`, box, 'Save', async () => {
     await api('PUT', here('/password'), { password: password.value });
     await start();
@@ -178,24 +225,24 @@ function render() {
   } });
   // One small switch for each place, below the main one.
   const small = (platform) => {
-    const connected = account.connections.some((c) => c.platform === platform);
+    const connected = platform === 'google' ? Boolean(data.google.title) : account.connections.some((c) => c.platform === platform);
     const on = account[`${platform}_from`] !== null;
     const input = h('input', { type: 'checkbox', role: 'switch', checked: connected && on, disabled: !connected, onchange: async () => {
       try {
         await api('PUT', here(`/platforms/${platform}`), { on: input.checked });
-        notify(`${PLATFORM[platform]} replies are ${input.checked ? 'on' : 'off'}.`);
+        notify(`${platform === 'google' ? 'Google review' : PLATFORM[platform]} replies are ${input.checked ? 'on' : 'off'}.`);
         await start();
       } catch (error) { input.checked = !input.checked; notify(error.message, true); }
     } });
     return h('label', { className: 'switch small' }, input, PLATFORM[platform], !connected && h('span', { className: 'muted' }, '(not connected)'));
   };
   const places = h('div', { className: account.enabled ? 'places' : 'places off', role: 'group', 'aria-label': 'Where the assistant replies' },
-    small('facebook'), small('instagram'),
-    h('label', { className: 'switch small' }, h('input', { type: 'checkbox', role: 'switch', disabled: true }), 'Google reviews', h('span', { className: 'muted' }, '(coming soon)')),
+    small('facebook'), small('instagram'), small('google'),
     !account.enabled && h('span', { className: 'muted small' }, 'The main switch is off, so nothing is answered.'));
   root.replaceChildren(h('div', { className: 'shell' }, sidebar(), h('main', { 'data-account': account.id }, [
     h('div', { className: 'head' }, h('h1', {}, account.name),
-      h('label', { className: 'switch' }, toggle, account.enabled ? 'Automatic replies on' : 'Automatic replies off')),
+      h('div', { className: 'row' }, h('label', { className: 'switch' }, toggle, account.enabled ? 'Automatic replies on' : 'Automatic replies off'),
+        h('button', { onclick: () => connections(account, data) }, 'Connections', (account.connections.some((c) => c.error) || account.google_problem) && h('span', { className: 'tag bad' }, 'Problem')))),
     places,
     h('div', { className: 'tabs', role: 'tablist' }, Object.entries(TABS).map(([key, label]) =>
       h('button', { role: 'tab', 'aria-selected': String(key === state.tab), onclick: open({ tab: key }) }, label))),
@@ -214,7 +261,7 @@ function setupGuide(account, { documents, ai }) {
       root.querySelector('.teach textarea').focus();
     }],
     ['AI key', 'The assistant needs it to write replies.', ai.label, 'Add key', () => addAiKey(account)],
-    ['Facebook or Instagram', 'Connect the page where customers write to you.', account.connections.length, 'Connect', open({ tab: 'settings' })],
+    ['Facebook or Instagram', 'Connect the page where customers write to you.', account.connections.length, 'Connect', () => connections(account, state.saved[account.id])],
   ];
   const next = steps.findIndex(([, , done]) => !done);
   if (next < 0) return null;
@@ -402,27 +449,37 @@ function inboxView(account, { conversations }) {
   return h('div', { className: 'inbox' }, list, chat);
 }
 
-const getPeople = () => api('GET', here(`/conversations${state.flagged ? '?flagged=1' : ''}`));
+async function getPeople() {
+  const day = state.inboxDay;
+  const [people, counts] = await Promise.all([
+    api('GET', here(`/conversations?offset=${zoneOffset()}${state.flagged ? '&flagged=1' : ''}${day ? `&day=${day}` : ''}`)),
+    day && api('GET', here(`/counts/${day}?offset=${zoneOffset()}`)),
+  ]);
+  return Object.assign(people, { counts });
+}
 async function getChat() {
   const id = state.chatId;
   return id ? (state.chats[id] = await api('GET', here(`/conversations/${id}`))) : undefined;
 }
 
 function drawPeople(box, people) {
-  const signature = JSON.stringify([people, state.chatId, state.flagged]);
+  const signature = JSON.stringify([people, people.counts, state.chatId, state.flagged, state.inboxDay]);
   if (box.dataset.signature === signature) return;
   box.dataset.signature = signature;
   const scroll = box.querySelector('.scroll')?.scrollTop ?? 0;
   box.replaceChildren(
     h('div', { className: 'row' }, h('label', { className: 'switch' },
       h('input', { type: 'checkbox', checked: state.flagged, onchange: (e) => open({ flagged: e.target.checked })() }), 'Only chats that need me')),
+    h('div', { className: 'row' }, dayPicker(state.inboxDay, (day) => open({ inboxDay: day })()),
+      state.inboxDay && h('button', { onclick: open({ inboxDay: null }) }, 'Show all'),
+      state.inboxDay && people.counts && h('p', { className: 'small' }, countLine(people.counts))),
     h('div', { className: 'scroll' }, people.length ? people.map((c) =>
       h('button', { className: 'person', 'aria-current': c.id === state.chatId ? 'true' : null, onclick: open({ chatId: c.id }) },
-        h('strong', {}, c.customer_name || 'Customer'),
-        h('span', { className: 'muted small' }, `${PLATFORM[c.platform]}, ${time(c.updated_at)}`),
+        h('span', { className: 'who' }, logo(c.platform), h('strong', {}, c.customer_name || 'Customer')),
+        h('span', { className: 'muted small' }, time(c.updated_at)),
         h('span', {}, c.preview ?? ''),
         c.flag && h('span', { className: 'flag' }, 'Needs you')))
-      : h('p', { className: 'empty' }, state.flagged ? 'No chats need you right now.' : 'Customer messages will appear here once a page is connected.')));
+      : h('p', { className: 'empty' }, state.inboxDay ? 'No chats on this day.' : state.flagged ? 'No chats need you right now.' : 'Customer messages will appear here once a page is connected.')));
   box.querySelector('.scroll').scrollTop = scroll;
 }
 
@@ -442,7 +499,7 @@ function drawChat(box, c) {
   box.replaceChildren(
     h('div', { className: 'row between' },
       h('div', {}, h('h2', {}, c.customer_name || 'Customer'),
-        h('p', { className: 'muted small' }, c.mode === 'ai' ? 'The assistant is handling this chat' : c.paused_until ? 'Your team replied, so the assistant is waiting 3 minutes' : 'Your team is handling this chat')),
+        h('p', { className: 'muted small' }, c.blocked_until > Date.now() ? `Abusive messages: no automatic replies until ${new Date(c.blocked_until).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}` : c.mode === 'ai' ? 'The assistant is handling this chat' : c.paused_until ? 'Your team replied, so the assistant is waiting 3 minutes' : 'Your team is handling this chat')),
       h('div', { className: 'row' },
         h('button', { className: 'link danger', onclick: () => dialog(`Delete this chat with ${c.customer_name || 'this customer'}?`,
           h('p', {}, 'Every message in this chat is removed from the portal for good. The chat in Facebook or Instagram stays as it is.'), 'Delete chat', async () => {
@@ -451,7 +508,8 @@ function drawChat(box, c) {
             render();
             notify('Chat deleted.');
           }, true) }, 'Delete chat'),
-        c.mode === 'ai' ? h('button', { onclick: change('/mode', { mode: 'human' }) }, 'Take over')
+        c.blocked_until > Date.now() ? h('button', { onclick: change('/mode', { mode: 'ai' }) }, 'Allow replies again')
+          : c.mode === 'ai' ? h('button', { onclick: change('/mode', { mode: 'human' }) }, 'Take over')
           : h('button', { onclick: change('/mode', { mode: 'ai' }) }, 'Hand back to assistant'))),
     ...(c.flag ? [h('div', { className: 'warning row between' }, h('span', {}, c.flag), h('button', { onclick: change('/resolve') }, 'Mark as done'))] : []),
     chat,
@@ -494,11 +552,15 @@ const PERIOD = { day: 'Today', week: 'Last 7 days', month: 'Last 30 days' };
 const ONLY = { all: 'All', complicated: 'Complicated', good: 'Good' };
 function dashboardView(account) {
   const box = h('div', { className: 'stack' });
+  const picked = new Set();
+  const named = () => PERIOD[state.period];
   const key = () => `${account.id} ${state.period} ${state.only}`;
-  const show = (change) => () => { Object.assign(state, change); draw(); read(new Event('open')); };
+  const show = (change) => () => { Object.assign(state, change); picked.clear(); draw(); read(new Event('open')); };
   const draw = () => {
     const known = state.boards[key()];
     const totals = known?.totals ?? state.totals?.[account.id];
+    const rows = known?.replies ?? [];
+    const id = (r) => `${r.source} ${r.id}`;
     const cards = h('div', { className: 'totals' }, Object.entries(PERIOD).map(([period, label]) => {
       const t = totals?.[period];
       return h('button', { className: 'total', 'aria-pressed': String(state.period === period), onclick: show({ period }) },
@@ -506,25 +568,59 @@ function dashboardView(account) {
         t && h('span', { className: 'row' }, h('span', { className: 'tag good' }, `${t.replies - t.complicated} good`),
           h('span', { className: t.complicated ? 'tag bad' : 'tag' }, `${t.complicated} complicated`)));
     }));
+    const remove = h('button', { className: 'danger', onclick: () => dialog(`Delete ${count(picked.size, 'entry', 'entries')} from the Dashboard?`,
+      h('p', {}, 'They no longer show or count here, and this cannot be undone. The chats stay in the Inbox, and nothing is removed from Facebook, Instagram or Google.'), 'Delete', async () => {
+        const entries = rows.filter((r) => picked.has(id(r))).map((r) => ({ id: r.id, source: r.source }));
+        await api('POST', `/accounts/${account.id}/dashboard/delete`, { entries });
+        picked.clear();
+        state.boards = {};
+        await read(new Event('open'));
+        notify('Deleted from the Dashboard.');
+      }, true) });
+    const boxes = rows.map((r) => h('input', { type: 'checkbox', 'aria-label': `Select ${r.customer_name || 'Customer'}`, checked: picked.has(id(r)),
+      onchange: (e) => { if (e.target.checked) picked.add(id(r)); else picked.delete(id(r)); chosen(); } }));
+    const every = h('input', { type: 'checkbox', onchange: () => { rows.forEach((r) => (every.checked ? picked.add(id(r)) : picked.delete(id(r)))); boxes.forEach((b) => { b.checked = every.checked; }); chosen(); } });
+    const chosen = () => {
+      remove.disabled = !picked.size;
+      remove.textContent = picked.size ? `Delete selected (${picked.size})` : 'Delete selected';
+      every.checked = rows.length > 0 && rows.every((r) => picked.has(id(r)));
+    };
+    chosen();
+    const person = (r) => {
+      const input = h('input', { type: 'checkbox', role: 'switch', checked: Boolean(r.complicated), onchange: async () => {
+        try {
+          await api('POST', `/accounts/${account.id}/dashboard/person`, { id: r.id, source: r.source, needs: input.checked });
+          state.boards = {};
+          notify(input.checked ? 'Marked as complicated. Your team should handle it.' : 'Marked as handled.');
+          await Promise.all([read(new Event('open')), load()]);
+        } catch (error) { input.checked = !input.checked; notify(error.message, true); }
+      } });
+      return h('label', { className: 'switch small' }, input, 'Needs a person', h('span', { className: 'muted' }, r.complicated ? 'Turn off once your team has handled it.' : 'Turn on if your team should look at it.'));
+    };
     const list = !known ? h('p', { className: 'empty' }, 'Loading…')
-      : !known.replies.length ? h('p', { className: 'empty' }, state.only === 'complicated' ? 'Nothing complicated. All good.' : 'No replies yet.')
-        : h('div', {}, known.replies.map((r) => h('details', { className: 'reply' },
-          h('summary', {}, h('span', { className: r.problem ? 'tag bad' : 'tag good' }, r.problem ? 'Complicated' : 'Good'),
-            h('strong', {}, r.customer_name || 'Customer'), h('span', { className: 'line' }, r.question || r.text),
-            h('span', { className: 'when' }, `${PLATFORM[r.platform]}, ${time(r.created_at)}`)),
-          h('div', { className: 'talk' }, r.problem && h('p', { className: 'warning small' }, r.problem),
-            r.question && bubble({ author: 'customer', text: r.question, created_at: r.created_at, status: 'done', sources: [], buttons: [] }),
-            bubble({ author: 'ai', text: r.text, created_at: r.created_at, status: 'done', sources: [], buttons: [] }),
-            r.conversation_id && h('div', {}, h('button', { onclick: open({ tab: 'inbox', chatId: r.conversation_id }) }, 'Open in Inbox'))))),
-        known.replies.length === 200 && h('p', { className: 'muted small' }, 'Showing the newest 200.'));
+      : !rows.length ? h('p', { className: 'empty' }, state.only === 'complicated' ? 'Nothing complicated. All good.' : 'No replies here.')
+        : h('div', {},
+          h('div', { className: 'row between chosen' }, h('label', { className: 'row' }, every, 'Select all'), remove),
+          rows.map((r, i) => h('div', { className: 'reply' }, boxes[i], h('details', {},
+            h('summary', {}, logo(r.platform), h('span', { className: r.complicated ? 'tag bad' : 'tag good' }, r.complicated ? 'Complicated' : r.problem ? 'Handled' : 'Good'),
+              h('strong', {}, r.customer_name || 'Customer'), r.stars && stars(r.stars), h('span', { className: 'line' }, r.question || r.text),
+              h('span', { className: 'when' }, `${{ comment: 'Comment', review: 'Review', message: 'Message' }[r.kind]}, ${time(r.created_at)}`)),
+            h('div', { className: 'talk' }, person(r), r.problem && h('p', { className: 'warning small' }, r.problem),
+              r.question && bubble({ author: 'customer', text: r.question, created_at: r.created_at, status: 'done', sources: [], buttons: [] }),
+              bubble({ author: 'ai', text: r.text, created_at: r.created_at, status: 'done', sources: [], buttons: [] }),
+              r.conversation_id && h('div', {}, h('button', { onclick: open({ tab: 'inbox', chatId: r.conversation_id, inboxDay: null }) }, 'Open in Inbox')))))),
+          rows.length === 200 && h('p', { className: 'muted small' }, 'Showing the newest 200.'));
     box.replaceChildren(cards, h('section', { className: 'panel' },
-      h('div', { className: 'row between' }, h('h2', {}, `Replies, ${PERIOD[state.period].toLowerCase()}`),
-        h('div', { className: 'row' }, Object.entries(ONLY).map(([only, label]) =>
-          h('button', { 'aria-pressed': String(state.only === only), onclick: show({ only }) }, label)))), list));
+      h('div', { className: 'row between' },
+        h('div', {}, h('h2', {}, `Replies, ${named() ? named().toLowerCase() : dayName(state.period)}`),
+          known?.counts && h('p', { className: 'muted small' }, `Received and sent: ${countLine(known.counts)}`),
+          h('p', { className: 'muted small' }, 'Complicated means a person from your team should handle it.')),
+        h('div', { className: 'row' }, dayPicker(named() ? null : state.period, (day) => show({ period: day ?? 'day' })()),
+          Object.entries(ONLY).map(([only, label]) => h('button', { 'aria-pressed': String(state.only === only), onclick: show({ only }) }, label)))), list));
   };
   const read = action(async () => {
     const wanted = key();
-    const board = await api('GET', `/accounts/${account.id}/dashboard?period=${state.period}&only=${state.only}&offset=${-new Date().getTimezoneOffset()}`);
+    const board = await api('GET', `/accounts/${account.id}/dashboard?period=${state.period}&only=${state.only}&offset=${zoneOffset()}`);
     state.boards[wanted] = board;
     (state.totals ??= {})[account.id] = board.totals;
     if (wanted === key()) draw();
@@ -554,7 +650,7 @@ function historyView(account) {
     if (!messages) { chats.replaceChildren(h('p', { className: 'empty' }, 'Loading…')); return; }
     const people = Map.groupBy(messages, (m) => m.conversation_id);
     chats.replaceChildren(h('h2', {}, dayName(day)), ...[...people].map(([id, all]) => h('details', { className: 'day', open: people.size === 1 },
-      h('summary', {}, h('strong', {}, all[0].customer_name || 'Customer'), ` ${PLATFORM[all[0].platform]}, ${count(all.length, 'message')}`),
+      h('summary', {}, logo(all[0].platform), h('strong', {}, all[0].customer_name || 'Customer'), ` ${count(all.length, 'message')}`),
       h('div', { className: 'talk' }, all.map(bubble)),
       h('div', {}, h('button', { onclick: open({ tab: 'inbox', chatId: id }) }, 'Open in Inbox')))));
   };
@@ -600,8 +696,92 @@ function commentsPanel(account) {
     latest);
 }
 
-function settingsView(account, { ai }) {
+// The AI key, the pages and the app secrets, opened from the button at the top right.
+function connections(account, { ai, google }) {
   const { webhook, owner } = state;
+  // Each button closes this list first, so it never shows something old afterwards.
+  const then = (go) => () => { box.close(); go(); };
+  const connection = (platform) => {
+    const c = account.connections.find((x) => x.platform === platform);
+    return h('li', {},
+      h('div', {}, h('div', { className: 'who' }, logo(platform), h('strong', {}, PLATFORM[platform])),
+        h('div', { className: 'muted small' }, c ? `Connected to ${c.name}` : 'Not connected'),
+        c?.error && h('div', { className: 'warning small' }, c.error)),
+      c ? h('button', { type: 'button', className: 'danger', onclick: then(() => dialog(`Disconnect ${c.name}?`,
+        h('p', {}, 'The assistant will stop replying there. Past chats stay in the inbox.'), 'Disconnect', async () => {
+          await api('DELETE', here(`/connections/${platform}`));
+          await start();
+        }, true)) }, 'Disconnect')
+        : h('button', { type: 'button', onclick: then(() => connect(platform)) }, 'Connect'));
+  };
+  const copy = (label, value) => h('div', { className: 'row' }, h('span', { className: 'small' }, label), h('code', {}, value),
+    h('button', { type: 'button', onclick: action(async () => { await navigator.clipboard.writeText(value); notify('Copied.'); }) }, 'Copy'));
+
+  const secrets = owner && [webhook.metaSecretSet && 'Facebook', webhook.instagramSecretSet && 'Instagram'].filter(Boolean);
+  const box = dialog('Connections', h('div', { className: 'stack' },
+    h('ul', { className: 'list' },
+      h('li', {}, h('div', {}, h('strong', {}, 'AI key'), h('div', { className: 'muted small' }, ai.label
+        ? `Connected to ${ai.label} (${ai.model}). It is saved, so you never need to add it again.`
+        : 'The assistant needs this to write replies. You add it only once.')),
+      h('button', { type: 'button', className: ai.label ? '' : 'primary', onclick: then(() => addAiKey(account)) }, ai.label ? 'Change key' : 'Add key')),
+      connection('facebook'), connection('instagram'),
+      h('li', {}, h('div', {}, h('div', { className: 'who' }, logo('google'), h('strong', {}, 'Google reviews')),
+        h('div', { className: 'muted small' }, google.title ? `Connected to ${google.title}` : google.signedIn ? 'Signed in. Choose your profile.'
+          : google.ready ? 'Not connected' : owner ? 'Add your Google app details first.' : 'The owner has to set this up first.'),
+        account.google_problem && h('div', { className: 'warning small' }, account.google_problem)),
+      google.signedIn ? h('div', { className: 'row' }, !google.title && h('button', { type: 'button', className: 'primary', onclick: then(() => chooseProfile(account)) }, 'Choose'),
+        h('button', { type: 'button', className: 'danger', onclick: then(() => dialog('Disconnect Google?', h('p', {}, 'New reviews will not be answered. Replies already on Google stay there.'), 'Disconnect', async () => {
+          await api('DELETE', here('/google'));
+          await start();
+        }, true)) }, 'Disconnect'))
+        : google.ready ? h('button', { type: 'button', onclick: then(action(async () => { location.href = (await api('POST', here('/google/start'))).url; })) }, 'Connect')
+          : owner && h('button', { type: 'button', onclick: then(() => addGoogleApp(google)) }, 'Add')),
+      owner && h('li', {}, h('div', {}, h('strong', {}, 'Facebook and Instagram secret keys'), h('div', { className: 'muted small' }, secrets.length
+        ? `Saved: ${secrets.join(' and ')}.` : 'Messages cannot arrive until you add your Meta app secrets.')),
+      h('button', { type: 'button', onclick: then(addMetaSecrets) }, secrets.length ? 'Change' : 'Add'))),
+    owner && h('details', {}, h('summary', {}, 'Webhook details for your Meta app'),
+      h('div', { className: 'stack' }, copy('Callback URL', webhook.callbackUrl), copy('Verify token', webhook.verifyToken)))));
+}
+
+function addGoogleApp({ redirect }) {
+  const clientId = h('input', { required: true, autocomplete: 'off' });
+  const clientSecret = h('input', { type: 'password', required: true, autocomplete: 'off' });
+  dialog('Add your Google app details', h('div', { className: 'stack' },
+    h('p', { className: 'muted small' }, 'From your Google Cloud project: APIs and services, then Credentials. The redirect address there must be exactly this one:'), h('code', {}, redirect),
+    field('Client ID', clientId), field('Client secret', clientSecret, 'It is stored encrypted and never shown again.')), 'Save', async () => {
+    await api('PUT', '/google-app', { clientId: clientId.value, clientSecret: clientSecret.value });
+    await start();
+    notify('Saved. Now connect Google.');
+  });
+}
+
+async function chooseProfile(account) {
+  try {
+    const profiles = await api('GET', here('/google/locations'));
+    if (!profiles.length) { notify('This Google login has no business profile. Connect with the one that manages it.', true); return; }
+    const choice = h('select', {}, profiles.map((p) => h('option', { value: p.name }, p.address ? `${p.title}, ${p.address}` : p.title)));
+    dialog(`Google profile of ${account.name}`, field('Which profile is it?', choice), 'Use this profile', async () => {
+      const { title } = await api('PUT', here('/google/location'), { name: choice.value });
+      await start();
+      notify(`Connected to ${title}. Turn on Google reviews when you are ready.`);
+    });
+  } catch (error) { notify(error.message, true); }
+}
+
+// Coming back from Google's sign-in page.
+async function backFromGoogle() {
+  const came = new URLSearchParams(location.search).get('google');
+  if (!came) return;
+  history.replaceState(null, '', '/');
+  if (!/^\d+$/.test(came)) { notify('Google was not connected. Open Connections and try again.', true); return; }
+  await load(Number(came));
+  state.accountId = Number(came);
+  render();
+  await chooseProfile(state.saved[came].account);
+}
+
+function settingsView(account) {
+  const { owner } = state;
   const name = h('input', { required: true, maxLength: 100, value: account.name });
   const assistantName = h('input', { maxLength: 40, value: account.assistant_name, placeholder: 'Preethi' });
   const tone = h('input', { required: true, maxLength: 200, value: account.tone });
@@ -611,30 +791,9 @@ function settingsView(account, { ai }) {
   const whatsapp = h('input', { type: 'tel', value: account.whatsapp, placeholder: '+91 98765 43210' });
   const map = h('input', { type: 'url', value: account.map_url, placeholder: 'https://maps.app.goo.gl/...' });
   const website = h('input', { type: 'url', value: account.website, placeholder: 'https://' });
-
-  const connection = (platform) => {
-    const c = account.connections.find((x) => x.platform === platform);
-    return h('li', {},
-      h('div', {}, h('strong', {}, PLATFORM[platform]),
-        h('div', { className: 'muted small' }, c ? `Connected to ${c.name}` : 'Not connected'),
-        c?.error && h('div', { className: 'warning small' }, c.error)),
-      c ? h('button', { className: 'danger', onclick: () => dialog(`Disconnect ${c.name}?`,
-        h('p', {}, 'The assistant will stop replying there. Past chats stay in the inbox.'), 'Disconnect', async () => {
-          await api('DELETE', here(`/connections/${platform}`));
-          await start();
-        }, true) }, 'Disconnect')
-        : h('button', { onclick: () => connect(platform) }, 'Connect'));
-  };
-  const copy = (label, value) => h('div', { className: 'row' }, h('span', { className: 'small' }, label), h('code', {}, value),
-    h('button', { onclick: action(async () => { await navigator.clipboard.writeText(value); notify('Copied.'); }) }, 'Copy'));
+  const booking = h('input', { maxLength: 200, value: account.booking_text });
 
   return h('div', { className: 'stack' },
-    h('section', { className: 'panel' },
-      h('div', { className: 'row between' },
-        h('div', {}, h('h2', {}, 'AI key'), h('p', { className: 'muted small' }, ai.label
-          ? `Connected to ${ai.label} (${ai.model}). It is saved, so you never need to add it again.`
-          : 'The assistant needs this to write replies. You add it only once.')),
-        h('button', { className: ai.label ? '' : 'primary', onclick: () => addAiKey(account) }, ai.label ? 'Change key' : 'Add key'))),
     commentsPanel(account),
     owner && h('section', { className: 'panel' },
       h('div', { className: 'row between' },
@@ -644,7 +803,7 @@ function settingsView(account, { ai }) {
         h('button', { className: account.has_password ? '' : 'primary', onclick: () => setPassword(account) }, account.has_password ? 'Change password' : 'Set password'))),
     h('form', { className: 'panel', onsubmit: action(async () => {
       await api('PUT', here(), { name: name.value, tone: tone.value, instructions: instructions.value, enabled: Boolean(account.enabled),
-        phone: phone.value, whatsapp: whatsapp.value, map_url: map.value, website: website.value, assistant_name: assistantName.value });
+        phone: phone.value, whatsapp: whatsapp.value, map_url: map.value, website: website.value, assistant_name: assistantName.value, booking_text: booking.value });
       await start();
       notify('Saved.');
     }) },
@@ -653,26 +812,19 @@ function settingsView(account, { ai }) {
     field('Extra guidance', instructions, 'Rules for every reply. Put prices and product facts in Documents.'),
     h('h2', {}, 'Contact buttons'), h('p', { className: 'muted' }, 'Customers can tap these when they ask for your number, WhatsApp or location.'),
     field('WhatsApp number', whatsapp), field('Phone number', phone), field('Google Maps link', map), field('Website', website),
+    field('Book appointment message', booking, 'The Book appointment button opens WhatsApp with this already typed.'),
     h('div', {}, h('button', { className: 'primary' }, 'Save'))),
-    h('section', { className: 'panel' }, h('h2', {}, 'Facebook and Instagram'),
-      h('ul', { className: 'list' }, connection('facebook'), connection('instagram')),
-      owner && h('div', { className: 'row between' }, h('p', { className: 'muted small' }, webhook.metaSecretSet || webhook.instagramSecretSet
-        ? `App secrets saved: ${[webhook.metaSecretSet && 'Facebook', webhook.instagramSecretSet && 'Instagram'].filter(Boolean).join(' and ')}.`
-        : 'Messages cannot arrive until you add your Meta app secrets.'),
-      h('button', { onclick: addMetaSecrets }, webhook.metaSecretSet || webhook.instagramSecretSet ? 'Change app secrets' : 'Add app secrets')),
-      owner && h('details', {}, h('summary', {}, 'Webhook details for your Meta app'),
-        h('div', { className: 'stack' }, copy('Callback URL', webhook.callbackUrl), copy('Verify token', webhook.verifyToken)))),
     owner && h('section', { className: 'panel' }, h('h2', {}, 'Delete this business'),
       h('p', { className: 'muted' }, 'Removes its documents, connections and chats for good.'),
-      h('div', {}, h('button', { className: 'danger', onclick: () => {
-        const typed = h('input', { required: true, autocomplete: 'off' });
-        dialog(`Delete ${account.name}?`, field(`Type ${account.name} to confirm`, typed, 'This cannot be undone.'), 'Delete', async () => {
-          if (typed.value.trim() !== account.name) throw new Error('The name does not match.');
-          await api('DELETE', here());
-          Object.assign(state, { accountId: null, chatId: null, tab: 'documents' });
+      h('div', {}, h('button', { className: 'danger', onclick: action(async () => {
+        const password = await passwordAgain(`Deleting ${account.name} needs the password you log in with.`);
+        dialog('Are you sure?', h('p', {}, `${account.name} will be deleted with all its documents, connections and chats. This cannot be undone.`), `Yes, delete ${account.name}`, async () => {
+          await api('DELETE', here(), undefined, password);
+          Object.assign(state, { accountId: null, chatId: null, tab: 'dashboard' });
           await start();
+          notify(`${account.name} was deleted.`);
         }, true);
-      } }, 'Delete business'))));
+      }) }, 'Delete business'))));
 }
 
 function addMetaSecrets() {
@@ -727,4 +879,4 @@ setInterval(catchUp, 60_000);
 root.addEventListener('input', () => { root.dataset.edited = 'yes'; });
 
 // On a first visit the login page is already showing, so only real problems need a message.
-start().catch((error) => { if (!root.children.length) { showLogin(); notify(error.message, true); } });
+start().then(backFromGoogle).catch((error) => { if (!root.children.length) { showLogin(); notify(error.message, true); } });

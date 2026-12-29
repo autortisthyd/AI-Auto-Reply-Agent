@@ -35,7 +35,7 @@ async function withClaude(replies, work, stop = 'end_turn') {
     server.close();
   }
 }
-const claude = (fields) => ({ quotes: [], buttons: [], outcome: 'answered', reply: '', follow_up_reply: 'Our team will reply soon.', reason: '', ...fields });
+const claude = (fields) => ({ language: 'English', quotes: [], buttons: [], outcome: 'answered', reply: '', follow_up_reply: 'Our team will reply soon.', reason: '', ...fields });
 
 test('a fact backed by a document is sent with its source', () => withClaude(
   [claude({ reply: 'It is ₹4,999.', quotes: [{ document_id: 7, text: 'Price: ₹4,999' }] })],
@@ -151,12 +151,18 @@ test('a key is saved, encrypted, only after it works', async () => {
 });
 
 test('contact questions get exact buttons from Settings', async () => {
-  const shop = { ...account, phone: '+919876543210', whatsapp: '+919876543210', map_url: 'https://maps.example/x', website: '' };
+  const shop = { ...account, phone: '+919876543210', whatsapp: '+919876543210', map_url: 'https://maps.example/x', website: '', booking_text: 'I need an appointment' };
   const say = async (fields) => (await geminiAgent(200, candidate(claude(fields))).reply({ account: shop, documents, history: ask('?') })).buttons;
   const WHATSAPP = { title: 'Chat on WhatsApp', url: 'https://wa.me/919876543210' };
   const CALL = { title: 'Call us', phone: '+919876543210' };
-  assert.deepEqual(await say({ reply: 'Call +91 98765 43210.', quotes: [{ document_id: 0, text: '+919876543210' }] }), [WHATSAPP, CALL]);
-  assert.deepEqual(await say({ reply: 'We are in Kollur.', buttons: ['map', 'website'] }), [{ title: 'Open in Google Maps', url: 'https://maps.example/x' }]);
+  const MAP = { title: 'Open in Google Maps', url: 'https://maps.example/x' };
+  assert.deepEqual(await say({ reply: 'Call +91 98765 43210.', quotes: [{ document_id: 0, text: '+919876543210' }] }), [WHATSAPP, CALL, MAP]);
+  assert.deepEqual(await say({ reply: 'Send your car model on WhatsApp.' }), [WHATSAPP, CALL, MAP]);
+  const BOOK = { title: 'Book appointment', url: 'https://wa.me/919876543210?text=I%20need%20an%20appointment' };
+  assert.deepEqual(await say({ reply: 'We are in Kollur.', buttons: ['map', 'website'] }), [MAP, CALL, BOOK]);
+  assert.deepEqual(await say({ reply: 'Call +91 98765 43210.', quotes: [{ document_id: 0, text: '+919876543210' }], buttons: ['call', 'whatsapp', 'book'] }), [WHATSAPP, CALL, BOOK]);
+  assert.ok(BOOK.title.length <= 20);
+  assert.deepEqual(await say({ reply: 'See our site.', buttons: ['website'] }), []);
   assert.deepEqual(await say({ reply: 'Hello!' }), []);
   for (const { title } of [WHATSAPP, CALL, { title: 'Open in Google Maps' }, { title: 'Visit our website' }]) assert.ok(title.length <= 20);
 });
@@ -224,4 +230,34 @@ test('a reply in the wrong letters is written again', () => withClaude(
   async (agent) => {
     assert.equal((await agent.reply({ account, documents, history: ask('hi') })).text, 'Namaste');
     assert.equal((await agent.reply({ account, documents, history: ask('ನಮಸ್ಕಾರ') })).text, 'ನಮಸ್ಕಾರ');
+  }));
+
+test('the warning for abuse carries the exact WhatsApp number and button', () => withClaude(
+  [claude({ outcome: 'abusive', reply: 'x' }), { language: 'English', warning: 'Please do not send abusive messages.' },
+    claude({ outcome: 'abusive', reply: 'x' }), { language: 'English', warning: 'Call 12345' }],
+  async (agent) => {
+    const shop = { ...account, whatsapp: '+919876543210', phone: '+919876543210' };
+    const first = await agent.reply({ account: shop, documents, history: ask('idiot'), introduce: false });
+    assert.equal(first.text, 'Please do not send abusive messages.\nWhatsApp: +91 98765 43210');
+    assert.deepEqual(first.buttons.map((b) => b.url), ['https://wa.me/919876543210']);
+    assert.ok(!(await agent.reply({ account: shop, documents, history: ask('idiot'), introduce: false })).text.includes('12345'));
+  }));
+
+test('the public words under a comment never carry figures or links', () => withClaude(
+  ['Sent you the PPF details in DM 😊', 'PPF is 4999', 'See www.example.com'].map((public_reply) => claude({ reply: 'Hi', public_reply })),
+  async (agent, requests) => {
+    const say = async () => (await agent.reply({ account, documents, history: ask('price?'), introduce: false, comment: { post: '', recent: ['DM sent!'] } })).publicText;
+    assert.deepEqual([await say(), await say(), await say()], ['Sent you the PPF details in DM 😊', null, null]);
+    assert.match(requests[0].body.system[1].text, /DM sent!/);
+  }));
+
+test('Telugu typed in English letters is not answered in English', () => withClaude(
+  [claude({ language: 'Telugu in English letters', reply: 'We will send you the price for your car.' }), claude({ language: 'Telugu in English letters', reply: 'Mee car model cheppandi, price pampistamu.' }),
+    claude({ reply: 'We will send you the price for your car.' })],
+  async (agent, requests) => {
+    const say = async (text) => (await agent.reply({ account, documents, history: ask(text), introduce: false })).text;
+    assert.match(await say('ppf entha'), /cheppandi/);
+    assert.match(requests[1].body.system[1].text, /wrote in Telugu in English letters/);
+    await say('ppf price?');
+    assert.equal(requests.length, 3, 'English is answered at once');
   }));

@@ -1,9 +1,12 @@
 import { encrypt, decrypt } from './secrets.js';
 
 // After someone on the team replies, the assistant leaves that chat to them for this long.
+const BLOCKED_FOR = 24 * 60 * 60_000;
 const PAUSE = 3 * 60_000;
 const TAKEN_FOR = 90_000;
 const DAY = 24 * 60 * 60_000;
+// How a comment is shown in the chat that its private message opened.
+const COMMENTED = 'Commented on your post: ';
 const SWITCHED_OFF = 'Replies were switched off.';
 // The main switch and the one of that platform, for a query that joins accounts as a.
 const ON = (platform) => `(a.enabled = 1 AND CASE ${platform} WHEN 'facebook' THEN a.facebook_from ELSE a.instagram_from END IS NOT NULL)`;
@@ -30,6 +33,8 @@ export function createStore(db, encryptionKey, now = Date.now) {
   const withToken = (row) => row && { ...row, token: decrypt(row.token, encryptionKey) };
   const touch = (id) => run('UPDATE conversations SET updated_at = ? WHERE id = ?', now(), id);
 
+  const cancelReviews = (accountId) => run(
+    `UPDATE reviews SET status = 'done', due_at = NULL WHERE account_id = ? AND status = 'waiting'`, accountId);
   const cancelComments = (accountId, platform = null) => run(
     `UPDATE comments SET status = 'done', due_at = NULL, problem = ?
      WHERE account_id = ? AND status IN ('waiting', 'public') AND platform = coalesce(?, platform)`, SWITCHED_OFF, accountId, platform);
@@ -49,17 +54,19 @@ export function createStore(db, encryptionKey, now = Date.now) {
       FROM accounts a ORDER BY a.id`),
     getAccount: (id) => get('SELECT * FROM accounts WHERE id = ?', id),
     createAccount(name) {
-      const { lastInsertRowid } = run('INSERT INTO accounts (name, enabled, created_at) VALUES (?, 1, ?)', name, now());
+      const { lastInsertRowid } = run('INSERT INTO accounts (name, enabled, booking_text, created_at) VALUES (?, 1, ?, ?)', name, 'Hi, I need an appointment.', now());
       return store.getAccount(lastInsertRowid);
     },
-    updateAccount(id, { name, tone, instructions, enabled, phone = '', whatsapp = '', map_url = '', website = '', assistant_name = '' }) {
+    updateAccount(id, { name, tone, instructions, enabled, phone = '', whatsapp = '', map_url = '', website = '', assistant_name = '', booking_text = null }) {
       transaction(() => {
         // Comments made while it was off stay unanswered, like messages.
+        if (enabled) run('UPDATE accounts SET google_from = ? WHERE id = ? AND enabled = 0 AND google_from IS NOT NULL', now(), id);
         if (enabled) run('UPDATE accounts SET comments_since = ? WHERE id = ? AND enabled = 0 AND comments_since IS NOT NULL', now(), id);
-        run('UPDATE accounts SET name = ?, tone = ?, instructions = ?, enabled = ?, phone = ?, whatsapp = ?, map_url = ?, website = ?, assistant_name = ? WHERE id = ?',
-          name, tone, instructions, enabled ? 1 : 0, phone, whatsapp, map_url, website, assistant_name, id);
+        run('UPDATE accounts SET name = ?, tone = ?, instructions = ?, enabled = ?, phone = ?, whatsapp = ?, map_url = ?, website = ?, assistant_name = ?, booking_text = coalesce(?, booking_text) WHERE id = ?',
+          name, tone, instructions, enabled ? 1 : 0, phone, whatsapp, map_url, website, assistant_name, booking_text, id);
         // Switching off cancels waiting replies, so nothing old is sent later.
         if (!enabled) {
+          cancelReviews(id);
           run('UPDATE conversations SET due_at = NULL WHERE account_id = ?', id);
           cancelComments(id);
         }
@@ -72,19 +79,20 @@ export function createStore(db, encryptionKey, now = Date.now) {
       return Boolean(account.enabled) && account[`${platform}_from`] !== null;
     },
     setPlatform(accountId, platform, on) {
-      const column = { facebook: 'facebook_from', instagram: 'instagram_from' }[platform];
+      const column = { facebook: 'facebook_from', instagram: 'instagram_from', google: 'google_from' }[platform];
       transaction(() => {
         if (on) { run(`UPDATE accounts SET ${column} = ? WHERE id = ? AND ${column} IS NULL`, now(), accountId); return; }
         run(`UPDATE accounts SET ${column} = NULL WHERE id = ?`, accountId);
         run('UPDATE conversations SET due_at = NULL WHERE account_id = ? AND platform = ?', accountId, platform);
-        cancelComments(accountId, platform);
+        if (platform === 'google') cancelReviews(accountId);
+        else cancelComments(accountId, platform);
       });
       return store.getAccount(accountId);
     },
     // Ids can be used again, so nothing that belongs to the old account may stay behind.
     deleteAccount: (id) => transaction(() => {
       run('DELETE FROM sessions WHERE account_id = ?', id);
-      run('DELETE FROM secrets WHERE name = ?', `ai:${id}`);
+      run('DELETE FROM secrets WHERE name IN (?, ?)', `ai:${id}`, `google:${id}`);
       return run('DELETE FROM accounts WHERE id = ?', id).changes > 0;
     }),
     accountPasswords: () => all('SELECT id, password_hash AS hash FROM accounts WHERE password_hash IS NOT NULL ORDER BY id'),
@@ -141,15 +149,34 @@ export function createStore(db, encryptionKey, now = Date.now) {
       run('DELETE FROM connections WHERE account_id = ? AND platform = ?', accountId, platform).changes > 0,
 
     // Conversations
-    listConversations: (accountId, flaggedOnly) => all(`
+    // With a day, only the chats in which something was said on it.
+    listConversations: (accountId, flaggedOnly, { start = 0, end = Number.MAX_SAFE_INTEGER } = {}) => all(`
       SELECT c.*, (SELECT text FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS preview
       FROM conversations c WHERE c.account_id = ? ${flaggedOnly ? 'AND c.flag IS NOT NULL' : ''}
-      ORDER BY c.updated_at DESC LIMIT 200`, accountId),
+        AND (? = 0 OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.created_at >= ? AND m.created_at < ?))
+      ORDER BY c.updated_at DESC LIMIT 200`, accountId, start, start, end),
+    // A period is day, week, month or one date, in the viewer's own time zone.
+    range(offset, period) {
+      if (/^\d/.test(period)) {
+        const start = Date.parse(`${period}T00:00:00Z`) - offset * 60_000;
+        return { start, end: start + DAY };
+      }
+      const midnight = Math.floor((now() + offset * 60_000) / DAY) * DAY - offset * 60_000;
+      return { start: midnight - { day: 0, week: 6, month: 29 }[period] * DAY, end: Number.MAX_SAFE_INTEGER };
+    },
+    counts: (accountId, { start, end }) => ({ ...get(`SELECT
+      (SELECT count(*) FROM comments WHERE account_id = :account AND text != '' AND created_at >= :start AND created_at < :end) AS comments,
+      (SELECT count(*) FROM reviews WHERE account_id = :account AND created_at >= :start AND created_at < :end) AS reviews,
+      count(CASE WHEN m.author = 'customer' AND m.text NOT LIKE '${COMMENTED}%' THEN 1 END) AS messages,
+      count(CASE WHEN m.author = 'ai' AND m.status = 'done' THEN 1 END)
+        + (SELECT count(*) FROM reviews WHERE account_id = :account AND status = 'done' AND reply_text IS NOT NULL AND received_at >= :start AND received_at < :end) AS replies
+      FROM messages m JOIN conversations c ON c.id = m.conversation_id
+      WHERE c.account_id = :account AND m.created_at >= :start AND m.created_at < :end`, { account: accountId, start, end }) }),
     getConversation: (accountId, id) => get('SELECT * FROM conversations WHERE account_id = ? AND id = ?', accountId, id),
     // Removes the chat and its messages for good, for a customer who asks for their data to be deleted.
     // Their comments are emptied but still known by number, so they are not answered a second time.
     deleteConversation: (accountId, id) => transaction(() => {
-      run(`UPDATE comments SET text = '', customer_name = NULL, customer_id = NULL, private_text = NULL, status = 'done', due_at = NULL
+      run(`UPDATE comments SET text = '', customer_name = NULL, customer_id = NULL, private_text = NULL, public_draft = NULL, status = 'done', due_at = NULL
            WHERE account_id = ? AND (platform, customer_id) IN (SELECT platform, customer_id FROM conversations WHERE id = ?)`, accountId, id);
       return run('DELETE FROM conversations WHERE account_id = ? AND id = ?', accountId, id).changes > 0;
     }),
@@ -171,24 +198,52 @@ export function createStore(db, encryptionKey, now = Date.now) {
     // How many replies went out today and in the last 7 and 30 days, and the replies themselves.
     // One is complicated when it needed the team or could not be delivered.
     dashboard(accountId, offset, period, only) {
-      const midnight = Math.floor((now() + offset * 60_000) / DAY) * DAY - offset * 60_000;
-      const since = { day: midnight, week: midnight - 6 * DAY, month: midnight - 29 * DAY };
-      const replies = `(
-        SELECT m.id, 'chat' AS kind, c.id AS conversation_id, c.platform, c.customer_name, m.text, m.created_at,
+      const replies = `(SELECT *, coalesce(needs_person, problem IS NOT NULL) AS complicated FROM (
+        SELECT m.id, 'chat' AS source, NULL AS stars, m.needs_person, c.id AS conversation_id, c.platform, c.customer_name, m.text, m.created_at,
           CASE WHEN m.status = 'failed' THEN coalesce(m.problem, 'This reply may not have arrived.') ELSE m.problem END AS problem,
           (SELECT q.text FROM messages q WHERE q.conversation_id = c.id AND q.author = 'customer' AND q.id < m.id ORDER BY q.id DESC LIMIT 1) AS question
         FROM messages m JOIN conversations c ON c.id = m.conversation_id
-        WHERE c.account_id = :account AND m.author = 'ai' AND m.status != 'sending' AND m.created_at >= :since
+        WHERE c.account_id = :account AND m.author = 'ai' AND m.status != 'sending' AND NOT m.hidden AND m.created_at >= :start AND m.created_at < :end
         UNION ALL
-        SELECT id, 'comment', NULL, platform, customer_name, coalesce(public_text, 'No reply was posted.'), received_at, problem, text
-        FROM comments WHERE account_id = :account AND status = 'done' AND problem IS NOT NULL AND problem != '${SWITCHED_OFF}' AND text != '' AND received_at >= :since)`;
+        SELECT id, 'comment', NULL, needs_person, NULL, platform, customer_name, coalesce(public_text, 'No reply was posted.'), received_at, problem, text
+        FROM comments WHERE account_id = :account AND status = 'done' AND problem IS NOT NULL AND problem != '${SWITCHED_OFF}' AND text != '' AND NOT hidden
+          AND received_at >= :start AND received_at < :end
+        UNION ALL
+        SELECT id, 'review', stars, needs_person, NULL, 'google', customer_name, coalesce(reply_text, 'No reply was posted.'), received_at, problem, text
+        FROM reviews WHERE account_id = :account AND status = 'done' AND (reply_text IS NOT NULL OR problem IS NOT NULL) AND NOT hidden
+          AND received_at >= :start AND received_at < :end))`;
       const totals = {};
-      for (const [name, start] of Object.entries(since)) {
-        totals[name] = { ...get(`SELECT count(*) AS replies, count(problem) AS complicated FROM ${replies}`, { account: accountId, since: start }) };
+      for (const name of ['day', 'week', 'month']) {
+        totals[name] = { ...get(`SELECT count(*) AS replies, coalesce(sum(complicated), 0) AS complicated FROM ${replies}`, { account: accountId, ...store.range(offset, name) }) };
       }
-      const which = { complicated: 'WHERE problem IS NOT NULL', good: 'WHERE problem IS NULL' }[only] ?? '';
-      return { totals, replies: all(`SELECT * FROM ${replies} ${which} ORDER BY created_at DESC, id DESC LIMIT 200`, { account: accountId, since: since[period] }) };
+      const which = { complicated: 'WHERE complicated', good: 'WHERE NOT complicated' }[only] ?? '';
+      const range = store.range(offset, period);
+      const rows = all(`SELECT * FROM ${replies} ${which} ORDER BY created_at DESC, id DESC LIMIT 200`, { account: accountId, ...range });
+      return {
+        totals,
+        counts: store.counts(accountId, range),
+        replies: rows.map((r) => {
+          const commented = Boolean(r.question?.startsWith(COMMENTED));
+          return { ...r, question: commented ? r.question.slice(COMMENTED.length) : r.question, kind: r.source === 'review' ? 'review' : commented || r.source === 'comment' ? 'comment' : 'message' };
+        }),
+      };
     },
+    // Marks a reply as needing a person or as handled. Its chat shows the same in the inbox.
+    setNeedsPerson: (accountId, { id, source }, needs) => transaction(() => {
+      const table = { comment: 'comments', review: 'reviews' }[source];
+      if (table) return run(`UPDATE ${table} SET needs_person = ? WHERE id = ? AND account_id = ?`, Number(needs), id, accountId).changes > 0;
+      const chat = get(`SELECT c.id, c.flag FROM messages m JOIN conversations c ON c.id = m.conversation_id
+        WHERE m.id = ? AND m.author = 'ai' AND c.account_id = ?`, id, accountId);
+      if (!chat) return false;
+      run('UPDATE messages SET needs_person = ? WHERE id = ?', Number(needs), id);
+      run('UPDATE conversations SET flag = ? WHERE id = ?', needs ? chat.flag ?? 'Marked on the Dashboard as needing a person.' : null, chat.id);
+      return true;
+    }),
+    // Takes entries off the dashboard. The chats themselves stay in the inbox and the history.
+    hideReplies: (accountId, entries) => transaction(() => entries.reduce((hidden, { id, source }) => hidden + (source !== 'chat'
+      ? run(`UPDATE ${source === 'review' ? 'reviews' : 'comments'} SET hidden = 1 WHERE id = ? AND account_id = ?`, id, accountId)
+      : run('UPDATE messages SET hidden = 1 WHERE id = ? AND conversation_id IN (SELECT id FROM conversations WHERE account_id = ?)', id, accountId)
+    ).changes, 0)),
     openConversation(accountId, platform, customerId) {
       run(`INSERT INTO conversations (account_id, platform, customer_id, updated_at) VALUES (?, ?, ?, ?)
            ON CONFLICT DO NOTHING`, accountId, platform, customerId, now());
@@ -206,8 +261,8 @@ export function createStore(db, encryptionKey, now = Date.now) {
         run(`INSERT INTO messages (conversation_id, author, text, created_at) VALUES (?, 'customer', ?, ?)`,
           conversation.id, text, at);
         run(`UPDATE conversations SET last_customer_at = max(coalesce(last_customer_at, 0), ?), updated_at = ?,
-             attempts = 0, due_at = CASE WHEN mode = 'ai' THEN ? WHEN ? IS NULL THEN NULL ELSE max(paused_until, ?) END WHERE id = ?`,
-          at, now(), dueAt, dueAt, dueAt, conversation.id);
+             attempts = 0, due_at = CASE WHEN blocked_until > ? THEN NULL WHEN mode = 'ai' THEN ? WHEN ? IS NULL THEN NULL ELSE max(paused_until, ?) END WHERE id = ?`,
+          at, now(), now(), dueAt, dueAt, dueAt, conversation.id);
         return true;
       });
     },
@@ -248,9 +303,15 @@ export function createStore(db, encryptionKey, now = Date.now) {
     setMode(accountId, id, mode) {
       return run(`UPDATE conversations SET mode = ?, due_at = NULL, paused_until = NULL, attempts = 0,
         flag = CASE WHEN ? = 'ai' THEN NULL ELSE flag END,
-        introduced = CASE WHEN ? = 'ai' THEN 0 ELSE introduced END
-        WHERE account_id = ? AND id = ?`, mode, mode, mode, accountId, id).changes > 0;
+        introduced = CASE WHEN ? = 'ai' THEN 0 ELSE introduced END,
+        blocked_until = CASE WHEN ? = 'ai' THEN NULL ELSE blocked_until END
+        WHERE account_id = ? AND id = ?`, mode, mode, mode, mode, accountId, id).changes > 0;
     },
+    // After abusive messages the customer is left alone for a day. A person can end that earlier.
+    block: (id) => run('UPDATE conversations SET blocked_until = ?, due_at = NULL WHERE id = ?', now() + BLOCKED_FOR, id),
+    unblock: (id) => run('UPDATE conversations SET blocked_until = NULL WHERE id = ?', id),
+    isBlocked: (accountId, platform, customerId) => Boolean(get(`SELECT 1 FROM conversations
+      WHERE account_id = ? AND platform = ? AND customer_id = ? AND blocked_until > ?`, accountId, platform, customerId, now())),
     setFlag: (id, reason) => run('UPDATE conversations SET flag = ?, updated_at = ? WHERE id = ?', reason, now(), id),
     clearFlag: (accountId, id) =>
       run('UPDATE conversations SET flag = NULL WHERE account_id = ? AND id = ?', accountId, id).changes > 0,
@@ -269,7 +330,8 @@ export function createStore(db, encryptionKey, now = Date.now) {
     nextDue: () => get(`SELECT min(at) AS at FROM (
       SELECT min(c.due_at) AS at FROM conversations c JOIN accounts a ON a.id = c.account_id
       WHERE (c.mode = 'ai' OR c.paused_until IS NOT NULL) AND ${ON('c.platform')}
-      UNION ALL SELECT min(due_at) FROM comments WHERE status IN ('waiting', 'public'))`).at,
+      UNION ALL SELECT min(due_at) FROM comments WHERE status IN ('waiting', 'public')
+      UNION ALL SELECT min(due_at) FROM reviews WHERE status = 'waiting')`).at,
     retryLater: (id, dueAt) => run(
       'UPDATE conversations SET due_at = ?, attempts = attempts + 1 WHERE id = ? AND due_at IS NOT NULL', dueAt, id),
     stopReplying: (id, reason) => run(
@@ -317,6 +379,34 @@ export function createStore(db, encryptionKey, now = Date.now) {
     },
 
     // Comments under posts
+    // Google reviews. Only those written after the switch was turned on are answered.
+    reviewAccounts: () => all('SELECT id FROM accounts WHERE enabled = 1 AND google_from IS NOT NULL').map(({ id }) => id),
+    setGoogleProblem: (accountId, problem) => run(
+      'UPDATE accounts SET google_problem = ? WHERE id = ? AND google_problem IS NOT ?', problem, accountId, problem),
+    addReviews: (accountId, reviews) => transaction(() => {
+      if (!store.isOn(accountId, 'google')) return 0;
+      const { google_from: since } = store.getAccount(accountId);
+      let added = 0;
+      for (const r of reviews) {
+        if (r.refused) run(`UPDATE reviews SET problem = 'Google did not accept this reply. Please answer it yourself.' WHERE account_id = ? AND review_id = ?`, accountId, r.name);
+        if (r.answered || r.at < since) continue;
+        added += Number(run(`INSERT INTO reviews (account_id, review_id, customer_name, stars, text, due_at, created_at, received_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, accountId, r.name, r.customerName ?? null, r.stars, r.text, now(), r.at, now()).changes);
+      }
+      return added;
+    }),
+    takeDueReviews: (limit, busy = []) => transaction(() => all(`SELECT id FROM reviews WHERE due_at <= ? AND status = 'waiting'
+      ORDER BY row_number() OVER (PARTITION BY account_id ORDER BY due_at, id), due_at LIMIT 50`, now())
+      .filter((r) => !busy.includes(r.id)).slice(0, limit).map(({ id }) => {
+        run('UPDATE reviews SET due_at = ?, attempts = attempts + 1 WHERE id = ?', now() + TAKEN_FOR, id);
+        return get('SELECT * FROM reviews WHERE id = ?', id);
+      })),
+    setReviewReply: (id, text) => run(`UPDATE reviews SET reply_text = ? WHERE id = ? AND status = 'waiting'`, text, id).changes > 0,
+    retryReview: (id, dueAt) => run(`UPDATE reviews SET due_at = ? WHERE id = ? AND status = 'waiting'`, dueAt, id),
+    finishReview: (id, problem) => run(`UPDATE reviews SET status = 'done', due_at = NULL, problem = ? WHERE id = ?`, problem, id),
+    // Google allows its content to be kept for 30 days. The number stays, so no review is answered twice.
+    forgetOldReviews: () => run(`UPDATE reviews SET text = '', customer_name = NULL, reply_text = NULL, problem = NULL, status = 'done', due_at = NULL
+      WHERE received_at < ? AND (reply_text IS NOT NULL OR text != '' OR problem IS NOT NULL)`, now() - 30 * DAY),
     setComments(accountId, on) {
       transaction(() => {
         run('UPDATE accounts SET comments_since = ?, comments_problem = NULL WHERE id = ?', on ? now() : null, accountId);
@@ -354,11 +444,11 @@ export function createStore(db, encryptionKey, now = Date.now) {
         return store.getComment(id);
       });
     }),
-    claimComment: (id, { text, buttons }) => run(`UPDATE comments SET status = 'sending', private_text = ?, private_buttons = ?, due_at = ?
-      WHERE id = ? AND status = 'waiting'`, text, JSON.stringify(buttons), now() + TAKEN_FOR, id).changes > 0,
+    claimComment: (id, { text, buttons, publicDraft = null }) => run(`UPDATE comments SET status = 'sending', private_text = ?, private_buttons = ?, public_draft = ?, due_at = ?
+      WHERE id = ? AND status = 'waiting'`, text, JSON.stringify(buttons), publicDraft, now() + TAKEN_FOR, id).changes > 0,
     retryComment: (id, dueAt) => run(`UPDATE comments SET status = 'waiting', due_at = ? WHERE id = ? AND status IN ('waiting', 'sending')`, dueAt, id),
     // The private message opens a chat, so the comment and the answer are shown there too.
-    commentMessaged: (id, { customerId, mid, text, buttons, sources, flag }) => transaction(() => {
+    commentMessaged: (id, { customerId, mid, text, buttons, sources, flag, abusive }) => transaction(() => {
       run(`UPDATE comments SET status = 'public', messaged = 1, attempts = 0, due_at = ?, customer_id = coalesce(?, customer_id) WHERE id = ?`,
         now() + TAKEN_FOR, customerId ?? null, id);
       const comment = store.getComment(id);
@@ -366,11 +456,12 @@ export function createStore(db, encryptionKey, now = Date.now) {
       const chat = store.openConversation(comment.account_id, comment.platform, comment.customer_id);
       if (mid) store.recordMid(chat.id, mid);
       run(`INSERT INTO messages (conversation_id, author, text, created_at) VALUES (?, 'customer', ?, ?)`,
-        chat.id, `Commented on your post: ${comment.text}`, comment.created_at);
+        chat.id, COMMENTED + comment.text, comment.created_at);
       run(`INSERT INTO messages (conversation_id, author, text, sources, buttons, problem, created_at) VALUES (?, 'ai', ?, ?, ?, ?, ?)`,
         chat.id, text, JSON.stringify(sources), JSON.stringify(buttons), flag, now());
       run(`UPDATE conversations SET introduced = 1, updated_at = ?, customer_name = coalesce(customer_name, ?), flag = coalesce(?, flag),
            last_customer_at = coalesce(last_customer_at, ?) WHERE id = ?`, now(), comment.customer_name, flag, comment.created_at, chat.id);
+      if (abusive) store.block(chat.id);
     }),
     commentNotMessaged: (id, problem) => run(
       `UPDATE comments SET status = 'public', attempts = 0, due_at = ?, problem = ? WHERE id = ?`, now() + TAKEN_FOR, problem, id),

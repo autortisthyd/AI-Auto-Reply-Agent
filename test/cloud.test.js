@@ -121,7 +121,7 @@ test('the portal works end to end the way Netlify runs it', async () => {
   const jobs = [];
   const call = (method, url, body, headers = {}) => handleRequest(
     new Request(`https://portal.example${url}`, { method, body: body && JSON.stringify(body),
-      headers: { 'x-requested-with': 'portal', 'x-forwarded-for': '1.1.1.1', ...(body && { 'content-type': 'application/json' }), ...headers } }),
+      headers: { 'x-requested-with': 'portal', 'x-password': 'a-long-test-password', 'x-forwarded-for': '1.1.1.1', ...(body && { 'content-type': 'application/json' }), ...headers } }),
     { ip: '9.9.9.9', waitUntil: (job) => jobs.push(job) });
   delete process.env.PORTAL_PASSWORD;
   assert.equal((await call('GET', '/health')).status, 503);

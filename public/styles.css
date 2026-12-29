@@ -119,7 +119,17 @@ button[aria-pressed=true] { border-color: var(--accent); background: var(--tint)
 .tag { border-radius: 6px; padding: 2px 8px; font-size: 12px; font-weight: 600; background: #eaeeec; color: var(--muted); white-space: nowrap; }
 .tag.good { background: #dff3e4; color: #1c6b34; }
 .tag.bad { background: #fbe3e0; color: var(--danger); }
-.reply { border-top: 1px solid var(--line); }
+.logo { width: 16px; height: 16px; flex: none; vertical-align: -3px; }
+.stars { color: #b06f00; letter-spacing: 1px; white-space: nowrap; }
+.who { display: flex; align-items: center; gap: 6px; }
+.pick { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.pick input { width: auto; padding: 7px 10px; }
+.chosen { padding-bottom: 10px; }
+.chosen input, .reply > input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: var(--accent); }
+button:disabled { opacity: .5; cursor: not-allowed; }
+.reply { border-top: 1px solid var(--line); display: flex; gap: 10px; align-items: flex-start; }
+.reply > input { margin-top: 13px; }
+.reply details { flex: 1; min-width: 0; }
 .reply summary { display: flex; align-items: center; gap: 10px; padding: 11px 2px; font-size: 14px; list-style: none; }
 .reply summary::-webkit-details-marker { display: none; }
 .reply summary strong { color: var(--ink); white-space: nowrap; }

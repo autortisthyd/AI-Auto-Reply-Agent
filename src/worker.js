@@ -1,4 +1,5 @@
 import { createCommentReplies } from './comments.js';
+import { createReviewReplies } from './reviews.js';
 import { BUTTON_TEXT_LIMIT, splitMessage } from './meta.js';
 
 const MINUTE = 60_000;
@@ -8,9 +9,11 @@ const MAX_REPLIES_PER_HOUR = 100; // Stops two robots answering each other for e
 // A short pause lets a customer finish a question they send in several messages.
 export const REPLY_DELAY = 1_000;
 
-export function createWorker({ store, agent, meta, log = console, now = Date.now, retryDelay = 5_000 }) {
+export function createWorker({ store, agent, meta, google, log = console, now = Date.now, retryDelay = 5_000 }) {
   const active = new Set();
   const activeComments = new Set();
+  const activeReviews = new Set();
+  const reviews = createReviewReplies({ store, agent, google, log, now });
   const comments = createCommentReplies({ store, agent, meta, log, now });
 
   // Retries only when Meta clearly did not accept the message, so a customer never gets it twice.
@@ -96,6 +99,8 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
         const claimed = s.claimAiReply(conversation, { text: result.text, sources: result.sources, buttons: result.buttons, seenMessageId, problem });
         if (claimed === null) return null;
         if (problem) s.setFlag(id, problem);
+        // Set before sending, so what they write meanwhile is not answered either.
+        if (result.outcome === 'abusive') s.block(id);
         return claimed;
       });
       if (messageId === null) return;
@@ -103,6 +108,7 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
         await deliver(connection, conversation, messageId, result.text, result.buttons);
       } catch (error) {
         log.error(`Conversation ${id}: ${error.message}`);
+        if (result.outcome === 'abusive' && !error.uncertain) await store.unblock(id); // They were never warned.
         await store.setFlag(id, error.uncertain
           ? 'A reply may not have arrived. Please check this chat.'
           : `A reply could not be sent. ${error.message}`);
@@ -159,9 +165,16 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
         due.forEach((c) => activeComments.add(c.id));
         await Promise.all(due.map((c) => comments.handle(c).catch((error) => log.error(error)).finally(() => activeComments.delete(c.id))));
       };
-      await Promise.all([chats(), underPosts()]);
+      const onGoogle = async () => {
+        const room = 2 - activeReviews.size;
+        if (room <= 0) return;
+        const due = await store.takeDueReviews(room, [...activeReviews]);
+        due.forEach((r) => activeReviews.add(r.id));
+        await Promise.all(due.map((r) => reviews.handle(r).catch((error) => log.error(error)).finally(() => activeReviews.delete(r.id))));
+      };
+      await Promise.all([chats(), underPosts(), onGoogle()]);
     },
-    lookUpComments: comments.lookUp,
+    lookUp: async () => { await Promise.all([comments.lookUp(), reviews.lookUp()]); },
 
     // For hosts that stop the program between requests: handles what is due now or very soon, then ends.
     async drain(limit = 20_000) {
@@ -187,7 +200,7 @@ export function createWorker({ store, agent, meta, log = console, now = Date.now
       store.flagInterruptedSends();
       const run = (job) => job().catch((error) => log.error(error));
       const timer = setInterval(() => run(this.tick), 500);
-      const lookUps = setInterval(() => run(comments.lookUp), MINUTE);
+      const lookUps = setInterval(() => run(this.lookUp), MINUTE);
       return () => { clearInterval(timer); clearInterval(lookUps); };
     },
   };

@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import test from 'node:test';
 import { publicReply } from '../src/comments.js';
 import { MetaError, createMeta, parseComments } from '../src/meta.js';
+import { createGoogle } from '../src/google.js';
 import { hashPassword } from '../src/secrets.js';
 import { createApp } from '../src/server.js';
 import { createWorker } from '../src/worker.js';
@@ -132,13 +133,13 @@ test('a public reply is tried again only when Meta clearly did not take it', asy
 
 test('Instagram comments are looked up, and deleting a chat empties them without a second answer', async () => {
   const s = scene({ platform: 'instagram' });
-  await s.worker.lookUpComments();
-  await s.worker.lookUpComments();
+  await s.worker.lookUp();
+  await s.worker.lookUp();
   await s.worker.drain();
   assert.equal(s.log.length, 2);
   s.store.deleteConversation(s.account.id, s.store.findConversation(s.account.id, 'instagram', 'u-p1').id);
   assert.deepEqual([s.rows()[0].text, s.rows()[0].private_text], ['', null]);
-  await s.worker.lookUpComments();
+  await s.worker.lookUp();
   await s.worker.tick();
   assert.equal(s.log.length, 2);
 });
@@ -193,13 +194,13 @@ test('two businesses each answer only their own comments, from their own documen
   };
   const agent = { reply: async ({ account, documents }) => ({ text: `${account.name}: ${documents.map((d) => d.text)}`, outcome: 'answered', sources: [], buttons: [] }) };
   const worker = createWorker({ store, agent, meta, log: quiet });
-  const server = createApp({ store, ai: { status: () => null }, agent, meta, worker, log: quiet,
+  const server = createApp({ store, google: createGoogle({ store, baseUrl: 'http://localhost' }), ai: { status: () => null }, agent, meta, worker, log: quiet,
     config: { baseUrl: 'http://localhost', passwordHash: hashPassword('owner-password'), verifyToken: 'v', metaAppSecret: 'fb' } }).listen(0, '127.0.0.1');
   t.after(() => { server.closeAllConnections(); server.close(); });
   await new Promise((resolve) => server.once('listening', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const call = async (method, path, body, cookie) => {
-    const response = await fetch(`${base}/api${path}`, { method, body: body && JSON.stringify(body), headers: { 'x-requested-with': 'portal', 'content-type': 'application/json', ...(cookie && { cookie }) } });
+    const response = await fetch(`${base}/api${path}`, { method, body: body && JSON.stringify(body), headers: { 'x-requested-with': 'portal', 'x-password': 'owner-password', 'content-type': 'application/json', ...(cookie && { cookie }) } });
     return { status: response.status, data: await response.json(), cookie: response.headers.get('set-cookie')?.split(';')[0] };
   };
   const inCars = (await call('POST', '/login', { password: 'password-Cars' })).cookie;
@@ -230,6 +231,22 @@ test('two businesses each answer only their own comments, from their own documen
   const board = await call('GET', `/accounts/${cars.id}/dashboard?period=week&only=good&offset=330`, null, inCars);
   assert.equal(board.data.totals.day.replies, 4);
   assert.equal((await call('GET', `/accounts/${cars.id}/dashboard`, null, inShoes)).status, 404);
+  assert.deepEqual(board.data.replies.map((r) => [r.kind, r.question]), Array(4).fill(['comment', 'price?']));
+  assert.deepEqual(board.data.counts, { comments: 4, reviews: 0, messages: 0, replies: 4 });
+  const [{ id, source }] = board.data.replies;
+  const mark = (needs, cookie) => call('POST', `/accounts/${cars.id}/dashboard/person`, { id, source, needs }, cookie);
+  assert.deepEqual([(await mark(true, inShoes)).status, (await mark('yes', inCars)).status, (await mark(true, inCars)).status], [404, 400, 200]);
+  assert.equal((await call('GET', `/accounts/${cars.id}/dashboard?only=complicated&offset=330`, null, inCars)).data.replies.length, 1);
+  const entries = board.data.replies.slice(0, 3).map(({ id, source }) => ({ id, source }));
+  assert.equal((await call('POST', `/accounts/${cars.id}/dashboard/delete`, { entries }, inShoes)).status, 404);
+  assert.equal((await call('POST', `/accounts/${cars.id}/dashboard/delete`, { entries: [{ id: 'x' }] }, inCars)).status, 400);
+  assert.deepEqual((await call('POST', `/accounts/${cars.id}/dashboard/delete`, { entries }, inCars)).data, { deleted: 3 });
+  assert.equal((await call('GET', `/accounts/${cars.id}/dashboard?offset=330`, null, inCars)).data.replies.length, 1);
+  const today = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+  assert.equal((await call('GET', `/accounts/${cars.id}/counts/${today}?offset=330`, null, inCars)).data.replies, 4);
+  assert.equal((await call('GET', `/accounts/${cars.id}/conversations?day=${today}&offset=330`, null, inCars)).data.length, 4);
+  assert.equal((await call('GET', `/accounts/${cars.id}/conversations?day=2020-01-01&offset=330`, null, inCars)).data.length, 0);
+  assert.equal((await call('GET', `/accounts/${cars.id}/counts/2026-99-99`, null, inCars)).status, 400);
   assert.equal((await call('GET', `/accounts/${cars.id}/dashboard?period=year`, null, inCars)).status, 400);
   await call('PUT', `/accounts/${cars.id}/comments`, { on: false }, inCars);
   assert.equal(store.getAccount(shoes.id).comments_since !== null, true);
@@ -263,4 +280,33 @@ test('each platform can be switched off on its own, for messages and comments', 
   assert.equal(s.log.length, 6);
   s.store.updateAccount(s.account.id, { ...s.store.getAccount(s.account.id), enabled: false });
   assert.equal(s.store.isOn(s.account.id, 'instagram'), false);
+});
+
+test('an abusive comment gets one private warning, nothing in public, and no more replies that day', async () => {
+  const s = scene({ reply: () => ({ outcome: 'abusive', reason: 'Abusive', text: 'Warning' }) });
+  s.comment('c1', 'idiots', { customerId: 'u-c1' });
+  await s.worker.tick();
+  s.comment('c2', 'idiots again', { customerId: 'u-c1' });
+  await s.worker.tick();
+  await s.worker.tick();
+  assert.deepEqual(s.log, [['dm', 'c1', 'Warning']]);
+  s.comment('c3', 'price?');
+  await s.worker.tick();
+  assert.equal(s.log.filter(([kind]) => kind === 'dm').length, 2, 'others are still answered');
+});
+
+test('the public reply is written for the comment, unless the private message failed', async () => {
+  let fail = false;
+  const s = scene({ reply: () => ({ publicText: 'We have sent the Thar PPF price in DM' }), dm: () => { if (fail) throw new MetaError('Refused'); } });
+  const posted = () => s.log.filter(([kind]) => kind === 'public').map(([, , text]) => text);
+  s.comment('c1', 'price?');
+  await s.worker.tick();
+  s.comment('c2', 'price?');
+  await s.worker.tick();
+  fail = true;
+  s.comment('c3', 'price?');
+  await s.worker.tick();
+  assert.equal(posted()[0], 'We have sent the Thar PPF price in DM');
+  assert.equal(new Set(posted()).size, 3, 'the same words are not used twice in a row');
+  assert.ok(!/sent/i.test(posted()[2]));
 });

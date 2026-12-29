@@ -2,6 +2,7 @@ import path from 'node:path';
 import { createAgent } from './agent.js';
 import { createAi } from './ai.js';
 import { openDb } from './db.js';
+import { createGoogle } from './google.js';
 import { createMeta } from './meta.js';
 import { createApp } from './server.js';
 import { createStore } from './store.js';
@@ -27,10 +28,11 @@ const store = createStore(openDb(path.resolve(env.DATA_DIR || 'data', 'agent.db'
 const ai = createAi({ store, env });
 const agent = createAgent({ ask: ai.ask });
 const meta = createMeta({ version: env.META_API_VERSION || 'v27.0' });
-const worker = createWorker({ store, agent, meta });
+const google = createGoogle({ store, baseUrl: config.baseUrl });
+const worker = createWorker({ store, agent, meta, google });
 
 worker.start();
 // Only the HTTPS proxy on the same machine should reach the app directly.
-createApp({ store, ai, agent, meta, worker, config }).listen(port, env.HOST || '127.0.0.1', () => {
+createApp({ store, ai, agent, meta, google, worker, config }).listen(port, env.HOST || '127.0.0.1', () => {
   console.log(`Portal running at ${config.baseUrl}`);
 });

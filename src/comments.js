@@ -59,7 +59,7 @@ export function createCommentReplies({ store, agent, meta, log = console, now = 
         documents: await store.documentTexts(account.id),
         history: [{ author: 'customer', text: comment.text }],
         introduce: !customer?.introduced,
-        comment: { post },
+        comment: { post, recent: (await store.recentPublicReplies(account.id)).slice(0, 8) },
       });
     } catch (error) {
       log.error(`Comment ${comment.id}: ${error.message}`);
@@ -86,26 +86,34 @@ export function createCommentReplies({ store, agent, meta, log = console, now = 
 
   async function answerPrivately(comment, account, connection) {
     if (now() - comment.created_at > WEEK) return store.finishComment(comment.id, 'The comment is older than seven days.');
+    if (comment.customer_id && await store.isBlocked(account.id, comment.platform, comment.customer_id)) return store.finishComment(comment.id, null);
     const post = comment.post_id ? await meta.postText(connection, comment.post_id) : '';
     const reply = await write(comment, account, post);
     if (!reply) return;
     const [text] = splitMessage(comment.platform, reply.text, reply.buttons.length ? BUTTON_TEXT_LIMIT : undefined);
-    if (!await store.claimComment(comment.id, { text, buttons: reply.buttons })) return;
+    if (!await store.claimComment(comment.id, { text, buttons: reply.buttons, publicDraft: reply.publicText })) return;
     try {
       const { recipientId, mid } = await sendPrivately(connection, comment, text, reply.buttons);
       await store.commentMessaged(comment.id, {
         customerId: recipientId ?? comment.customer_id, mid, text, buttons: reply.buttons, sources: reply.sources,
+        abusive: reply.outcome === 'abusive',
         flag: reply.outcome && reply.outcome !== 'answered' ? reply.reason || 'A customer needs a reply from your team.' : null,
       });
+      // Abuse gets the private warning only, not a cheerful line in public.
+      if (reply.outcome === 'abusive') await store.finishComment(comment.id, null);
     } catch (error) {
       log.error(`Comment ${comment.id}: ${error.message}`);
+      if (reply.outcome === 'abusive' && !error.retry) return store.finishComment(comment.id, `An abusive comment was not answered. ${error.message}`);
       if (error.retry && comment.attempts < MAX_ATTEMPTS) return store.retryComment(comment.id, now() + 30_000);
       await store.commentNotMessaged(comment.id, `The private message was not sent. ${error.message}`);
     }
   }
 
   async function answerPublicly(comment, connection) {
-    const text = publicReply(comment.text, comment.messaged, await store.recentPublicReplies(comment.account_id));
+    // The AI's own words say that a DM was sent, so they are only used when that is true.
+    const recent = await store.recentPublicReplies(comment.account_id);
+    const draft = comment.messaged && !recent.includes(comment.public_draft) ? comment.public_draft : null;
+    const text = draft || publicReply(comment.text, comment.messaged, recent);
     // Marked first, so a comment never gets two public replies.
     if (!await store.claimPublicReply(comment.id, text)) return;
     try {

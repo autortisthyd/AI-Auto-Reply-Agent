@@ -229,6 +229,62 @@ test('the dashboard counts replies by day, week and month and tags the complicat
   assert.deepEqual(board('month', 'complicated').replies.map((r) => r.question), ['question today', 'question week']);
   assert.equal(board('week', 'complicated').replies[1].problem, 'Price is not in the documents.');
   assert.equal(board('month', 'good').replies.length, 3);
+  assert.deepEqual(board('2026-12-30', 'all').counts, { comments: 0, reviews: 0, messages: 2, replies: 1 });
+  assert.equal(board('2026-12-10', 'all').replies.length, 1);
+  assert.equal(s.store.listConversations(s.account.id, false, s.store.range(330, '2026-12-10')).length, 1);
+  assert.equal(s.store.listConversations(s.account.id, false, s.store.range(330, '2026-12-11')).length, 0);
+  // The team can say a reply is handled, or that one needs them. The inbox shows the same.
+  const [price] = board('week', 'complicated').replies.slice(-1);
+  const flag = () => s.store.conversationById(price.conversation_id).flag;
+  assert.equal(s.store.setNeedsPerson(s.account.id + 1, price, false), false);
+  assert.equal(s.store.setNeedsPerson(s.account.id, price, false), true);
+  assert.deepEqual([board('week', 'all').totals.week.complicated, flag()], [1, null]);
+  s.store.setNeedsPerson(s.account.id, price, true);
+  assert.equal(board('week', 'all').totals.week.complicated, 2);
+  assert.match(flag(), /needing a person/);
+  // Deleting takes an entry off the dashboard and leaves the chat alone. Another business cannot do it.
   const other = connectedAccount(s.store, { name: 'Other', page: 'P2' });
+  const [first] = board('day', 'all').replies;
+  assert.equal(s.store.hideReplies(other.id, [first]), 0);
+  assert.equal(s.store.hideReplies(s.account.id, [first]), 1);
+  assert.equal(board('day', 'all').totals.day.replies, 1);
+  assert.ok(s.store.messages(first.conversation_id).some((m) => m.id === first.id));
   assert.equal(s.store.dashboard(other.id, 330, 'month', 'all').totals.month.replies, 0);
+});
+
+test('an abusive customer is warned once, left alone for a day, and then answered as usual', async () => {
+  const s = scene({ reply: ({ history }) => (/idiot/.test(history.at(-1).text) ? { outcome: 'abusive', reason: 'Abusive', text: 'Warning' } : {}) });
+  const other = s.store.openConversation(s.account.id, 'facebook', 'C2');
+  s.say('m1', 'idiot');
+  await s.worker.tick();
+  s.clock.now += 60_000;
+  s.say('m2', 'idiot again');
+  s.say('m3', 'price?');
+  s.store.addCustomerMessage(other, { mid: 'o1', text: 'hi', at: s.clock.now, dueAt: s.clock.now });
+  await s.worker.tick();
+  assert.deepEqual(s.sent, ['Warning', 'Hello'], 'only the other customer is answered');
+  // A reply from the team does not end the day early.
+  await s.worker.sendHuman(s.current(), 'Please be polite');
+  s.clock.now += 10 * 60_000;
+  s.say('m4', 'hello?');
+  await s.worker.tick();
+  assert.equal(s.sent.length, 3);
+  s.clock.now += 24 * 60 * 60_000;
+  s.say('m5', 'price please');
+  await s.worker.tick();
+  assert.deepEqual(s.sent.slice(3), ['Hello']);
+  // The team can also allow replies again at once.
+  s.say('m6', 'idiot');
+  await s.worker.tick();
+  s.store.setMode(s.account.id, s.chat.id, 'ai');
+  s.say('m7', 'sorry, price?');
+  await s.worker.tick();
+  assert.deepEqual(s.sent.slice(4), ['Warning', 'Hello']);
+});
+
+test('a customer who never got the warning is not left without replies', async () => {
+  const s = scene({ reply: () => ({ outcome: 'abusive', reason: 'Abusive', text: 'Warning' }), send: () => { throw new MetaError('Refused'); } });
+  s.say('m1', 'idiot');
+  await s.worker.tick();
+  assert.equal(s.current().blocked_until, null);
 });

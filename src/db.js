@@ -85,6 +85,24 @@ CREATE TABLE IF NOT EXISTS comments (
   UNIQUE (platform, comment_id)
 );
 CREATE INDEX IF NOT EXISTS comments_account ON comments(account_id, id);
+CREATE TABLE IF NOT EXISTS reviews (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  review_id TEXT NOT NULL,
+  customer_name TEXT,
+  stars INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'done')),
+  reply_text TEXT,
+  problem TEXT,
+  needs_person INTEGER,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  due_at INTEGER,
+  created_at INTEGER NOT NULL,
+  received_at INTEGER NOT NULL,
+  UNIQUE (account_id, review_id)
+);
 CREATE TABLE IF NOT EXISTS secrets (
   name TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -117,12 +135,24 @@ export function openDb(file, journal = 'WAL') {
     ['documents', 'kind', "TEXT NOT NULL DEFAULT 'file'"], // file, link, or note (typed by the owner)
     ['accounts', 'password_hash', 'TEXT'], // Opens this business only.
     ['sessions', 'account_id', 'INTEGER'], // Empty for the owner, who sees every business.
+    ['messages', 'hidden', 'INTEGER NOT NULL DEFAULT 0'], // Deleted from the dashboard only.
+    ['comments', 'hidden', 'INTEGER NOT NULL DEFAULT 0'],
+    ['comments', 'public_draft', 'TEXT'], // Written with the private message, posted once that has gone out.
+    // The team's own answer to whether a person must look at a reply. Empty until someone says so.
+    ['messages', 'needs_person', 'INTEGER'],
+    ['comments', 'needs_person', 'INTEGER'],
     ['messages', 'problem', 'TEXT'], // Why a reply was complicated. Empty when all went well.
     ['accounts', 'comments_since', 'INTEGER'], // Comments from then on are answered. Empty when that is off.
     ['accounts', 'comments_problem', 'TEXT'],
     // Each platform has its own switch: empty is off, and a time is when it was switched on again.
     ['accounts', 'facebook_from', 'INTEGER DEFAULT 0'],
     ['accounts', 'instagram_from', 'INTEGER DEFAULT 0'],
+    // Google reviews are answered in public, so they stay off until someone switches them on.
+    ['accounts', 'google_from', 'INTEGER'],
+    ['accounts', 'google_problem', 'TEXT'],
+    // What the Book appointment button types in WhatsApp. The businesses that were already here work on cars.
+    ['accounts', 'booking_text', "TEXT NOT NULL DEFAULT 'Hi, I need an appointment for my car.'"],
+    ['conversations', 'blocked_until', 'INTEGER'], // Nothing is answered until then, after abusive messages.
     ['conversations', 'paused_until', 'INTEGER'], // When the assistant may answer again after a person replied.
   ]) {
     const exists = db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column);

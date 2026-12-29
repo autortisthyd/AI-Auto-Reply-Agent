@@ -2,6 +2,7 @@ import { getStore } from '@netlify/blobs';
 import { createAgent } from './agent.js';
 import { createAi } from './ai.js';
 import { createCloudStore } from './cloud-store.js';
+import { createGoogle } from './google.js';
 import { createMeta } from './meta.js';
 import { hashPassword, sha256 } from './secrets.js';
 import { createApp } from './server.js';
@@ -32,8 +33,9 @@ function start(env = process.env) {
     const baseUrl = (env.BASE_URL || env.URL || 'http://localhost').replace(/\/+$/, '');
     const meta = createMeta({ version: env.META_API_VERSION || 'v27.0', baseUrl });
     const agent = createAgent({ ask: ai.ask });
-    const worker = createWorker({ store, agent, meta });
-    const app = createApp({ store, ai, agent, meta, worker, config: {
+    const google = createGoogle({ store, baseUrl });
+    const worker = createWorker({ store, agent, meta, google });
+    const app = createApp({ store, ai, agent, meta, google, worker, config: {
       baseUrl,
       passwordHash: hashPassword(env.PORTAL_PASSWORD),
       verifyToken: env.VERIFY_TOKEN || sha256(`verify:${env.ENCRYPTION_KEY}`).slice(0, 32),
@@ -69,12 +71,12 @@ export async function handleRequest(request, context) {
   return new Response([204, 304].includes(response.status) ? null : await response.arrayBuffer(), { status: response.status, headers: answer });
 }
 
-// Runs every five minutes: finishes replies that were cut off, looks for new Instagram comments and makes the daily copy.
+// Runs every five minutes: finishes replies that were cut off, looks for new Instagram comments and Google reviews and makes the daily copy.
 export async function upkeep() {
   if (settingsProblem(process.env)) return;
   const { store, worker } = await start();
   await store.flagInterruptedSends(Date.now() - 2 * 60_000);
-  await worker.lookUpComments();
+  await worker.lookUp();
   await worker.drain(1_000);
   await store.dailyCare();
 }
