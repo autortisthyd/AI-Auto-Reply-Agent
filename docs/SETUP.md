@@ -86,12 +86,17 @@ The portal has public pages for Meta's app details: `/privacy`, `/terms` and `/d
 
 - It replies about one second after a customer stops typing, plus the time the AI takes.
 - Entries deleted on the **Dashboard** disappear only from there and from its totals. The chats stay in the inbox.
-- Every change in **Settings** or **Connections** asks for the password again. Deleting a business asks once more after that. The switches at the top do not.
+- Every change in **Settings**, **Connections** or **Documents**, and deleting a chat, asks for the password again. Deleting a business asks once more after that. The switches at the top do not.
 - The main switch turns every reply on or off. The small ones below it do the same for Facebook or Instagram alone, for messages and comments. Whatever arrives while a switch is off stays in the inbox and is not answered later.
 - If the documents do not cover a question, it says your team will follow up and marks the chat **Needs you**.
 - Complaints, refunds and requests for a person are marked **Needs you**. The assistant keeps replying.
 - When you reply, from the portal or from the Facebook or Instagram app, the assistant leaves that chat to you for 3 minutes. Then it answers anything still waiting. **Take over** stops it until you hand the chat back.
 - If the AI service fails, the customer gets a short message that your team will reply, and the chat is marked **Needs you**.
+- After 10 automatic replies in a chat within an hour (or 60 in a day), the customer is told that your team will reply, and the chat is marked **Needs you**. Automatic replies start again after 24 hours, or earlier with **Allow replies again**. For comments, one person gets 10 answers a day.
+- After five questions in a row that have nothing to do with the business, the customer gets the WhatsApp, map and website buttons instead of another answer.
+- Interested customers are asked for their name and mobile number. When someone shares a number, it is listed on the **Dashboard** under **Names and mobile numbers** with the service they want, which you can download for Excel, and the chat is marked **Needs you** so your team can call.
+- **Connections**, **Google Sheet** copies new names and mobile numbers to a sheet within about five minutes. Keep the sheet shared only with your team. Deleting a chat does not remove its row there.
+- Changing the owner's password logs everyone out.
 - Meta allows normal replies only within 24 hours of the customer's last message.
 - With **Comment replies** on, each new comment gets one private message about what was asked and one short public reply in varied words. If Meta refuses the private message, the public reply asks them to message you instead. Replies inside comment threads are left alone.
 - Meta announces Instagram comments only to apps with Advanced Access. Until then they are looked up every five minutes on the 15 newest posts.

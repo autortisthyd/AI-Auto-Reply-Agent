@@ -141,6 +141,7 @@ export function openDb(file, journal = 'WAL') {
     // The team's own answer to whether a person must look at a reply. Empty until someone says so.
     ['messages', 'needs_person', 'INTEGER'],
     ['comments', 'needs_person', 'INTEGER'],
+    ['messages', 'off_topic', 'INTEGER NOT NULL DEFAULT 0'], // The customer's question had nothing to do with the business.
     ['messages', 'problem', 'TEXT'], // Why a reply was complicated. Empty when all went well.
     ['accounts', 'comments_since', 'INTEGER'], // Comments from then on are answered. Empty when that is off.
     ['accounts', 'comments_problem', 'TEXT'],
@@ -152,6 +153,12 @@ export function openDb(file, journal = 'WAL') {
     ['accounts', 'google_problem', 'TEXT'],
     // What the Book appointment button types in WhatsApp. The businesses that were already here work on cars.
     ['accounts', 'booking_text', "TEXT NOT NULL DEFAULT 'Hi, I need an appointment for my car.'"],
+    // What the customer typed in the chat. Deleted together with it.
+    ['conversations', 'mobile', 'TEXT'],
+    ['conversations', 'mobile_at', 'INTEGER'],
+    ['conversations', 'given_name', 'TEXT'],
+    ['conversations', 'sheet_sent', 'TEXT'], // What the Google Sheet holds for this chat, to notice changes.
+    ['conversations', 'service', 'TEXT'], // What the customer is looking for, in a few words.
     ['conversations', 'blocked_until', 'INTEGER'], // Nothing is answered until then, after abusive messages.
     ['conversations', 'paused_until', 'INTEGER'], // When the assistant may answer again after a person replied.
   ]) {

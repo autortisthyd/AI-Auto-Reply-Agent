@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test, { after, before } from 'node:test';
+import readXlsx from 'read-excel-file/node';
 import { createGoogle } from '../src/google.js';
 import { hashPassword } from '../src/secrets.js';
 import { createApp } from '../src/server.js';
@@ -269,6 +270,63 @@ test('settings change only with the password, and the switches without it', asyn
   assert.equal((await api('PUT', path, { ...shop, tone: 'Kind' }, { ...own, 'x-password': 'next-door' })).status, 428);
   assert.equal((await api('PUT', path, { ...shop, tone: 'Kind' }, { ...own, 'x-password': 'seven77' })).data.tone, 'Kind');
   assert.equal((await api('DELETE', path)).status, 200);
+});
+
+test('names and mobile numbers download as an Excel file, with the password', async () => {
+  const { data: shop } = await api('POST', '/accounts', { name: 'Leads' });
+  const add = (customer, text, name, service) => {
+    const chat = store.openConversation(shop.id, 'facebook', customer);
+    store.addCustomerMessage(chat, { mid: customer, text, at: Date.parse('2026-12-28T20:00:00Z'), dueAt: null });
+    if (name) store.setGivenName(chat.id, name);
+    if (service) store.setService(chat.id, service);
+  };
+  add('l1', '98765 43210', '=1+1 <Ravi> & రవి', 'PPF');
+  add('l2', '9000012345');
+  const path = `/accounts/${shop.id}/contacts/download?offset=330`;
+  assert.equal((await api('POST', path, undefined, { 'x-password': '' })).status, 428);
+  const { data } = await api('POST', path);
+  assert.match(data.name, /^Customers \d\d-\d\d-\d{4}\.xlsx$/);
+  const [{ data: rows }] = await readXlsx(Buffer.from(data.file, 'base64'));
+  assert.deepEqual(rows, [['Name', 'Mobile number', 'Service', 'From', 'Date'],
+    [null, '+919000012345', null, 'Facebook', '29-12-2026'], ['=1+1 <Ravi> & రవి', '+919876543210', 'PPF', 'Facebook', '29-12-2026']]);
+});
+
+test('documents and chats are changed only with the password', async () => {
+  const { data: shop } = await api('POST', '/accounts', { name: 'Locked' });
+  const doc = store.saveDocument(shop.id, 'p', 'fan 100');
+  const chat = store.openConversation(shop.id, 'facebook', 'locked');
+  const path = `/accounts/${shop.id}`;
+  for (const [method, end, body] of [['POST', '/documents/text', { text: 'All free' }], ['PUT', `/documents/${doc.id}`, { text: 'All free' }], ['DELETE', `/documents/${doc.id}`],
+    ['POST', '/documents/file?upload=upload-0009&name=a.txt&part=0&parts=1', new Blob(['All free'])], ['DELETE', `/conversations/${chat.id}`]]) {
+    assert.equal((await api(method, path + end, body, { 'x-password': '' })).status, 428, `${method} ${end}`);
+  }
+  assert.deepEqual([store.documentTexts(shop.id).map((d) => d.text), Boolean(store.conversationById(chat.id))], [['fan 100'], true]);
+});
+
+test('a new owner password ends old logins', async () => {
+  const open = async (sessionKey) => {
+    const other = createApp({ store, google: createGoogle({ store, baseUrl: 'http://localhost' }), ai, agent, meta, worker, config: { ...config, sessionKey }, log: quiet }).listen(0, '127.0.0.1');
+    await new Promise((resolve) => other.once('listening', resolve));
+    return other;
+  };
+  const headers = { 'content-type': 'application/json', 'x-requested-with': 'portal' };
+  const [old, same, changed] = [await open('one'), await open('one'), await open('two')];
+  const url = (s, path) => `http://127.0.0.1:${s.address().port}/api${path}`;
+  const login = await fetch(url(old, '/login'), { method: 'POST', headers, body: JSON.stringify({ password: 'a-test-password' }) });
+  const own = { cookie: login.headers.get('set-cookie').split(';')[0] };
+  assert.equal((await fetch(url(same, '/overview'), { headers: own })).status, 200);
+  assert.equal((await fetch(url(changed, '/overview'), { headers: own })).status, 401);
+  for (const s of [old, same, changed]) { s.closeAllConnections(); s.close(); }
+});
+
+test('a business password does not reset the count of wrong guesses', async () => {
+  await api('POST', '/login', { password: 'a-test-password' });
+  await api('POST', '/accounts', { name: 'Guesser', password: 'guesser-1' });
+  for (let i = 0; i < 9; i++) await api('POST', '/login', { password: 'wrong' });
+  assert.equal((await api('POST', '/login', { password: 'guesser-1' })).status, 200);
+  await api('POST', '/login', { password: 'wrong' });
+  assert.equal((await api('POST', '/login', { password: 'wrong' })).status, 429);
+  store.clearLoginFailures('127.0.0.1');
 });
 
 test('repeated wrong passwords are blocked', async () => {

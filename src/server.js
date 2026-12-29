@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { extractText } from './documents.js';
 import { parseComments, parseEvents, validSignature } from './meta.js';
 import { hashPassword, randomToken, sha256, verifyPassword } from './secrets.js';
+import { toXlsx } from './sheet.js';
 import { readPage as readWebPage } from './webpage.js';
 import { REPLY_DELAY } from './worker.js';
 
@@ -57,7 +58,7 @@ const callPage = ({ name, phone, whatsapp }) => `<!doctype html>
 </body>
 </html>`;
 
-export function createApp({ store, ai, agent, meta, google, worker, config, readPage = readWebPage, log = console }) {
+export function createApp({ store, ai, agent, meta, google, sheets, worker, config, readPage = readWebPage, log = console }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 'loopback');
@@ -151,9 +152,11 @@ export function createApp({ store, ai, agent, meta, google, worker, config, read
   api.use(express.json({ limit: '5mb' }));
 
   const cookie = { httpOnly: true, sameSite: 'strict', secure: config.baseUrl.startsWith('https:'), path: '/' };
+  // The key changes with the owner's password, so a new password ends every login made with the old one.
+  const sessionId = (token) => sha256(`${token}${config.sessionKey ?? ''}`);
   const sessionHash = (req) => {
     const match = /(?:^|;\s*)session=([a-f0-9]{64})/.exec(req.get('cookie') ?? '');
-    return match && sha256(match[1]);
+    return match && sessionId(match[1]);
   };
 
   // null for the owner, the business's id for its own password, undefined for a wrong one.
@@ -171,8 +174,9 @@ export function createApp({ store, ai, agent, meta, google, worker, config, read
     }
     const token = randomToken();
     await store.run((s) => {
-      s.clearLoginFailures(req.ip);
-      s.addSession(sha256(token), Date.now() + SESSION_LENGTH, accountId);
+      // Only the owner's password clears the count. A business could otherwise go on guessing the owner's.
+      if (accountId === null) s.clearLoginFailures(req.ip);
+      s.addSession(sessionId(token), Date.now() + SESSION_LENGTH, accountId);
     });
     res.cookie('session', token, { ...cookie, maxAge: SESSION_LENGTH }).json({ ok: true });
   });
@@ -233,6 +237,7 @@ export function createApp({ store, ai, agent, meta, google, worker, config, read
         documents: await store.listDocuments(account.id),
         ai: await ai.status(account.id) ?? {},
         google: await google.status(account.id),
+        sheet: await sheets?.status(account.id) ?? { connected: false },
       }),
       ...(owner && { webhook: {
         callbackUrl: `${config.baseUrl}/webhooks/meta`,
@@ -381,10 +386,21 @@ export function createApp({ store, ai, agent, meta, google, worker, config, read
     res.json({ ok: true });
   });
 
+  // Google Sheet that new names and mobile numbers are copied to
+  account.post('/sheet/script', passwordAgain, async (req, res) => res.json({ script: await sheets.script(req.account.id) }));
+  account.put('/sheet', passwordAgain, async (req, res) => {
+    await sheets.connect(req.account.id, requireText(req.body?.url, 'Web app address', 400));
+    res.json({ ok: true });
+  });
+  account.delete('/sheet', passwordAgain, async (req, res) => {
+    await sheets.disconnect(req.account.id);
+    res.json({ ok: true });
+  });
+
   // Documents
   account.get('/documents', async (req, res) => res.json(await store.listDocuments(req.account.id)));
   // Files arrive in pieces, because some hosts only accept small requests. The last piece starts the reading.
-  account.post('/documents/file', express.raw({ type: '*/*', limit: PART_SIZE }), async (req, res) => {
+  account.post('/documents/file', express.raw({ type: '*/*', limit: PART_SIZE }), passwordAgain, async (req, res) => {
     const { upload } = req.query;
     const name = requireText(req.query.name, 'File name', 1000).slice(-200);
     const part = Number(req.query.part);
@@ -406,7 +422,7 @@ export function createApp({ store, ai, agent, meta, google, worker, config, read
     res.status(201).json({ size: text.length, ...await store.saveDocument(req.account.id, name, text, { keep: req.query.keep === '1' }) });
   });
   // Whatever was typed or pasted in the box. A line that is only a link is opened and read; the rest is a note.
-  account.post('/documents/text', async (req, res) => {
+  account.post('/documents/text', passwordAgain, async (req, res) => {
     const lines = requireText(req.body?.text, 'Information', MAX_TEXT).split('\n');
     const isLink = (line) => /^https?:\/\/\S+$/i.test(line.trim()) && URL.canParse(line.trim());
     const links = [...new Set(lines.filter(isLink).map((line) => line.trim()))];
@@ -426,7 +442,7 @@ export function createApp({ store, ai, agent, meta, google, worker, config, read
     if (!added.length) fail(400, problems.join(' '));
     res.status(201).json({ added: added.map((d) => d.name), problems });
   });
-  account.put('/documents/:id', async (req, res) => {
+  account.put('/documents/:id', passwordAgain, async (req, res) => {
     const current = await store.getDocument(req.account.id, Number(req.params.id)) ?? fail(404, 'Document not found.');
     await store.saveDocument(req.account.id, current.name, requireText(req.body?.text, 'Text', MAX_TEXT), { kind: current.kind });
     res.json({ ok: true });
@@ -434,7 +450,7 @@ export function createApp({ store, ai, agent, meta, google, worker, config, read
   account.get('/documents/:id', async (req, res) => {
     res.json(await store.getDocument(req.account.id, Number(req.params.id)) ?? fail(404, 'Document not found.'));
   });
-  account.delete('/documents/:id', async (req, res) => {
+  account.delete('/documents/:id', passwordAgain, async (req, res) => {
     if (!await store.deleteDocument(req.account.id, Number(req.params.id))) fail(404, 'Document not found.');
     res.json({ ok: true });
   });
@@ -524,6 +540,14 @@ export function createApp({ store, ai, agent, meta, google, worker, config, read
     if (!['day', 'week', 'month'].includes(period)) realDay(period);
     res.json(await store.dashboard(req.account.id, offsetOf(req), period, only));
   });
+  // The names and mobile numbers as an Excel file. They are personal details, so the password is asked for.
+  account.post('/contacts/download', passwordAgain, async (req, res) => {
+    const offset = offsetOf(req);
+    const day = (at) => new Date(at + offset * 60_000).toISOString().slice(0, 10).split('-').reverse().join('-');
+    const rows = (await store.contacts(req.account.id)).map((c) => [c.name, c.mobile, c.service, { facebook: 'Facebook', instagram: 'Instagram' }[c.platform], day(c.mobile_at)]);
+    const file = toXlsx('Customers', [['Name', 'Mobile number', 'Service', 'From', 'Date'], ...rows], [26, 18, 30, 12, 13]);
+    res.json({ name: `Customers ${day(Date.now())}.xlsx`, file: file.toString('base64') });
+  });
   account.post('/dashboard/person', async (req, res) => {
     const { id, source, needs } = req.body ?? {};
     if (!Number.isInteger(id) || !['chat', 'comment', 'review'].includes(source) || typeof needs !== 'boolean') fail(400, 'Choose a reply.');
@@ -548,7 +572,7 @@ export function createApp({ store, ai, agent, meta, google, worker, config, read
     await store.setMode(req.account.id, conversation.id, req.body.mode);
     res.json({ ok: true });
   });
-  account.delete('/conversations/:id', async (req, res) => {
+  account.delete('/conversations/:id', passwordAgain, async (req, res) => {
     await store.deleteConversation(req.account.id, (await findConversation(req)).id);
     res.json({ ok: true });
   });

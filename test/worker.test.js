@@ -117,7 +117,7 @@ test('a send that Meta clearly refused for being busy is retried', async () => {
   assert.deepEqual([tries, s.sent.length, s.current().flag], [3, 1, null]);
 });
 
-test('no reply after 24 hours, when switched off, or past the hourly cap', async () => {
+test('no reply after 24 hours or when switched off', async () => {
   const late = scene();
   late.say('m1', 'hi', late.clock.now - 25 * 3_600_000);
   await late.worker.tick();
@@ -131,10 +131,36 @@ test('no reply after 24 hours, when switched off, or past the hourly cap', async
   off.store.updateAccount(off.account.id, { ...off.account, enabled: true });
   await off.worker.tick();
   assert.deepEqual(off.sent, []);
+});
 
-  const busy = scene();
-  for (let i = 0; i < 102; i++) { busy.say(`m${i}`, 'hi'); await busy.worker.tick(); }
-  assert.equal(busy.sent.length, 100);
+test('after ten replies in a row the team takes over for a day, then replies start again', async () => {
+  const s = scene();
+  const say = async (mid, text = 'price?') => { s.say(mid, text); await s.worker.tick(); };
+  for (let i = 0; i < 10; i++) await say(`m${i}`);
+  assert.equal(s.sent.length, 10);
+  await say('eleven', 'ధర ఎంత');
+  assert.equal(s.sent.length, 11);
+  assert.match(JSON.stringify(s.sent.at(-1)), /మా టీమ్/);
+  assert.match(s.current().flag, /24 hours/);
+  await say('twelve');
+  s.clock.now += 23 * 3_600_000;
+  await say('later');
+  assert.equal(s.sent.length, 11, 'silent for the rest of the day');
+  s.clock.now += 2 * 3_600_000;
+  await say('next day');
+  assert.equal(s.sent.length, 12);
+  assert.doesNotMatch(JSON.stringify(s.sent.at(-1)), /team will reply/);
+});
+
+test('a chat stopped for too many messages can be allowed again at once', async () => {
+  const s = scene();
+  for (let i = 0; i < 11; i++) { s.say(`m${i}`, 'price?'); await s.worker.tick(); }
+  assert.match(JSON.stringify(s.sent.at(-1)), /team will reply/);
+  s.store.setMode(s.account.id, s.current().id, 'ai');
+  s.say('again', 'price?');
+  await s.worker.tick();
+  assert.equal(s.sent.length, 12);
+  assert.doesNotMatch(JSON.stringify(s.sent.at(-1)), /team will reply/);
 });
 
 test('a restart in the middle of sending flags the chat instead of sending again', async () => {
@@ -191,10 +217,11 @@ test('after a person replies, the assistant waits and then answers what is still
   assert.equal(s.sent.length, 2);
 });
 
-test('a long chat gets a reply to every message', async () => {
+test('a long chat at a normal pace gets a reply to every message', async () => {
   let s;
   s = scene({ reply: () => ({ text: `Answer ${s.asked.length}`, buttons: s.asked.length % 2 ? [{ title: 'Map', url: 'https://x.y' }] : [] }) });
   for (let i = 1; i <= 25; i++) {
+    s.clock.now += 7 * 60_000; // Slower than ten an hour.
     s.say(`m${i}`, `question ${i}`);
     s.clock.now += 1_500;
     await s.worker.tick();
@@ -287,4 +314,34 @@ test('a customer who never got the warning is not left without replies', async (
   s.say('m1', 'idiot');
   await s.worker.tick();
   assert.equal(s.current().blocked_until, null);
+});
+
+test('after five off-topic questions in a row the customer gets the contacts, until they ask about the business', async () => {
+  const s = scene({ reply: (input) => ({ text: 'We can help with cars.', offTopic: !/ppf/.test(input.history.at(-1).text) }) });
+  s.store.updateAccount(s.account.id, { ...s.store.getAccount(s.account.id), whatsapp: '+919912299883', map_url: 'https://maps.example/x', website: 'https://shop.example' });
+  const say = async (mid, text) => { s.clock.now += 7 * 60_000; s.say(mid, text); await s.worker.tick(); return JSON.stringify(s.sent.at(-1)); };
+  for (let i = 0; i < 5; i++) assert.match(await say(`a${i}`, 'who won the match'), /We can help/);
+  assert.match(await say('six', 'who won the match'), /not about our services/);
+  assert.deepEqual(s.store.messages(s.chat.id).at(-1).buttons.map((b) => b.title), ['Chat on WhatsApp', 'Open in Google Maps', 'Visit our website']);
+  assert.match(await say('real', 'ppf price'), /We can help/);
+  assert.match(await say('again', 'who won the match'), /We can help/);
+});
+
+test('a mobile number and name shared in a chat are listed on the dashboard until the chat is deleted', async () => {
+  for (const [text, mobile] of [['Ravi 98765 43210', '+919876543210'], ['+91-9876543210', '+919876543210'], ['my number is 09876543210', '+919876543210'],
+    ['is 9912299883 your number', undefined], ['order 123456789012345', undefined], ['budget 50000', undefined]]) {
+    const s = scene({ reply: () => ({ customerName: /Ravi/.test(text) ? 'Ravi' : null }) });
+    s.store.updateAccount(s.account.id, { ...s.store.getAccount(s.account.id), phone: '+919912299883' });
+    s.store.setCustomerName(s.chat.id, 'Profile');
+    s.say('m1', text);
+    await s.worker.tick();
+    const other = s.store.createAccount('Other');
+    const listed = () => s.store.dashboard(s.account.id, 330, 'day', 'all').contacts;
+    assert.equal(listed()[0]?.mobile, mobile, text);
+    assert.equal(/shared their mobile number/.test(s.current().flag ?? ''), Boolean(mobile), text);
+    if (mobile) assert.equal(listed()[0].name, /Ravi/.test(text) ? 'Ravi' : 'Profile');
+    assert.deepEqual(s.store.contacts(other.id), []);
+    s.store.deleteConversation(s.account.id, s.chat.id);
+    assert.deepEqual(listed(), []);
+  }
 });

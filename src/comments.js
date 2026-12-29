@@ -3,6 +3,7 @@ import { BUTTON_TEXT_LIMIT, splitMessage } from './meta.js';
 const MINUTE = 60_000;
 const WEEK = 7 * 24 * 60 * MINUTE; // Meta allows a private reply for seven days.
 const MAX_ATTEMPTS = 3;
+const MAX_PER_DAY = 10; // For one person, so nobody can use up the AI's daily limit.
 const PATIENCE = 60 * MINUTE; // How long to wait for a busy AI before sending a simple message instead.
 
 // Shown under the comment once the private message has gone out.
@@ -87,6 +88,9 @@ export function createCommentReplies({ store, agent, meta, log = console, now = 
   async function answerPrivately(comment, account, connection) {
     if (now() - comment.created_at > WEEK) return store.finishComment(comment.id, 'The comment is older than seven days.');
     if (comment.customer_id && await store.isBlocked(account.id, comment.platform, comment.customer_id)) return store.finishComment(comment.id, null);
+    if (comment.customer_id && await store.commentsBefore(comment, now() - 24 * 60 * MINUTE) >= MAX_PER_DAY) {
+      return store.finishComment(comment.id, 'Too many comments from this person in one day. Please check them.');
+    }
     const post = comment.post_id ? await meta.postText(connection, comment.post_id) : '';
     const reply = await write(comment, account, post);
     if (!reply) return;
@@ -96,7 +100,7 @@ export function createCommentReplies({ store, agent, meta, log = console, now = 
       const { recipientId, mid } = await sendPrivately(connection, comment, text, reply.buttons);
       await store.commentMessaged(comment.id, {
         customerId: recipientId ?? comment.customer_id, mid, text, buttons: reply.buttons, sources: reply.sources,
-        abusive: reply.outcome === 'abusive',
+        abusive: reply.outcome === 'abusive', service: reply.service,
         flag: reply.outcome && reply.outcome !== 'answered' ? reply.reason || 'A customer needs a reply from your team.' : null,
       });
       // Abuse gets the private warning only, not a cheerful line in public.

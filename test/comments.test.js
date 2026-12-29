@@ -9,7 +9,7 @@ import { createApp } from '../src/server.js';
 import { createWorker } from '../src/worker.js';
 import { connectedAccount, quiet, setup } from './helpers.js';
 
-function scene({ reply, dm, open, platform = 'facebook', on = true } = {}) {
+function scene({ reply, dm, open, person, platform = 'facebook', on = true } = {}) {
   const clock = { now: 1_000_000_000_000 };
   const { store } = setup(() => clock.now);
   const account = connectedAccount(store, { platform });
@@ -19,7 +19,7 @@ function scene({ reply, dm, open, platform = 'facebook', on = true } = {}) {
   const asked = [];
   const meta = {
     postText: async () => 'PPF on a new Thar',
-    sendPrivateReply: async (c, id, text, buttons) => { log.push(['dm', id, text]); await dm?.(text, buttons); return { recipientId: `u-${id}`, mid: `mid-${id}` }; },
+    sendPrivateReply: async (c, id, text, buttons) => { log.push(['dm', id, text]); await dm?.(text, buttons); return { recipientId: person ?? `u-${id}`, mid: `mid-${id}` }; },
     replyToComment: async (c, id, text) => { log.push(['public', id, text]); await open?.(); },
     recentComments: async () => [{ commentId: 'p1', postId: 'v', customerName: 'ravi', text: 'price?', at: clock.now }],
     showTyping: async () => {}, customerName: async () => null, sendText: async (c, to, text) => { log.push(['chat', to, text]); return 'x'; },
@@ -309,4 +309,14 @@ test('the public reply is written for the comment, unless the private message fa
   assert.equal(posted()[0], 'We have sent the Thar PPF price in DM');
   assert.equal(new Set(posted()).size, 3, 'the same words are not used twice in a row');
   assert.ok(!/sent/i.test(posted()[2]));
+});
+
+test('one person cannot use up the AI with comments, and others still get answers', async () => {
+  const s = scene({ person: 'same' });
+  for (let i = 0; i < 12; i++) s.comment(`c${i}`, 'price?', { customerId: 'same' });
+  for (let i = 0; i < 15; i++) await s.worker.tick();
+  assert.equal(s.asked.length, 10);
+  s.comment('other', 'price?');
+  await s.worker.tick();
+  assert.equal(s.asked.length, 11);
 });

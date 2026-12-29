@@ -7,6 +7,7 @@ import { createMeta } from './meta.js';
 import { hashPassword, sha256 } from './secrets.js';
 import { createApp } from './server.js';
 import { createWorker } from './worker.js';
+import { createSheets } from './sheets.js';
 
 // What is wrong with the settings, in words the owner can act on. Null when all is well.
 export function settingsProblem(env) {
@@ -34,10 +35,12 @@ function start(env = process.env) {
     const meta = createMeta({ version: env.META_API_VERSION || 'v27.0', baseUrl });
     const agent = createAgent({ ask: ai.ask });
     const google = createGoogle({ store, baseUrl });
-    const worker = createWorker({ store, agent, meta, google });
-    const app = createApp({ store, ai, agent, meta, google, worker, config: {
+    const sheets = createSheets({ store });
+    const worker = createWorker({ store, agent, meta, google, sheets });
+    const app = createApp({ store, ai, agent, meta, google, sheets, worker, config: {
       baseUrl,
       passwordHash: hashPassword(env.PORTAL_PASSWORD),
+      sessionKey: sha256(`session:${env.ENCRYPTION_KEY}:${env.PORTAL_PASSWORD}`),
       verifyToken: env.VERIFY_TOKEN || sha256(`verify:${env.ENCRYPTION_KEY}`).slice(0, 32),
       metaAppSecret: env.META_APP_SECRET,
       instagramAppSecret: env.INSTAGRAM_APP_SECRET,

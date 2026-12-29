@@ -94,7 +94,7 @@ function dialog(title, content, confirmLabel, onConfirm, danger = false) {
 }
 
 // Asks for the password until it is right, and stops everything if the box is closed.
-async function passwordAgain(why = 'Settings are changed only with the password you log in with.') {
+async function passwordAgain(why = 'Changes are saved only with the password you log in with.') {
   for (let problem = ''; ;) {
     const typed = await new Promise((resolve, reject) => {
       let given = null;
@@ -286,10 +286,11 @@ function askDetails(account) {
     field('Address', address), field('Opening hours', hours),
     field('Phone number', phone), field('WhatsApp number', whatsapp), field('Google Maps link', map), field('Website', website),
     field('Assistant\'s name', assistantName, 'Customers see this name in replies.')), 'Save', async () => {
+    const password = await passwordAgain();
     await api('PUT', here(), { ...account, enabled: Boolean(account.enabled), phone: phone.value, whatsapp: whatsapp.value,
-      map_url: map.value, website: website.value, assistant_name: assistantName.value });
+      map_url: map.value, website: website.value, assistant_name: assistantName.value }, password);
     const about = [['What we do', work], ['Address', address], ['Opening hours', hours]].filter(([, x]) => x.value.trim()).map(([label, x]) => `${label}: ${x.value.trim()}`);
-    if (about.length) await api('POST', here('/documents/text'), { text: [`${ABOUT}${account.name}`, ...about].join('\n') });
+    if (about.length) await api('POST', here('/documents/text'), { text: [`${ABOUT}${account.name}`, ...about].join('\n') }, password);
     await start();
     notify('Saved.');
   });
@@ -297,13 +298,13 @@ function askDetails(account) {
 
 // Documents
 const PART_SIZE = 4 * 1024 * 1024;
-async function sendFile(file, keep) {
+async function sendFile(file, keep, password) {
   if (file.size > 5 * PART_SIZE) throw new Error(`${file.name} is larger than 20 MB.`);
   const upload = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
   const parts = Math.max(1, Math.ceil(file.size / PART_SIZE));
   for (let part = 0; part < parts; part++) {
     const query = new URLSearchParams({ upload, name: file.name, part, parts, ...(keep && { keep: '1' }) });
-    await api('POST', here(`/documents/file?${query}`), file.slice(part * PART_SIZE, (part + 1) * PART_SIZE));
+    await api('POST', here(`/documents/file?${query}`), file.slice(part * PART_SIZE, (part + 1) * PART_SIZE), password);
   }
 }
 
@@ -326,6 +327,9 @@ function documentsView(account, { documents }) {
   const picker = h('input', { type: 'file', multiple: true, hidden: true, accept: '.pdf,.docx,.xlsx,.csv,.txt,.md', onchange: () => upload([...picker.files]) });
   const add = h('button', { type: 'button', onclick: () => picker.click() }, 'Add files');
   async function upload(files) {
+    if (!files.length) return;
+    let password;
+    try { password = await passwordAgain(); } catch (error) { picker.value = ''; notify(error.message, true); return; }
     add.disabled = true;
     add.textContent = 'Reading files…';
     const problems = [];
@@ -334,7 +338,7 @@ function documentsView(account, { documents }) {
       const known = state.saved[account.id].documents.some((d) => d.name === file.name);
       const answer = known ? await choose(`You already have ${file.name}`, 'Keep both, or replace the old one with this one?', 'Keep both', 'Replace the old one') : 'second';
       if (!answer) continue;
-      try { await sendFile(file, answer === 'first'); count++; } catch (error) { problems.push(error.message); }
+      try { await sendFile(file, answer === 'first', password); count++; } catch (error) { problems.push(error.message); }
     }
     await start();
     if (problems.length) notify(problems.join(' '), true);
@@ -499,7 +503,7 @@ function drawChat(box, c) {
   box.replaceChildren(
     h('div', { className: 'row between' },
       h('div', {}, h('h2', {}, c.customer_name || 'Customer'),
-        h('p', { className: 'muted small' }, c.blocked_until > Date.now() ? `Abusive messages: no automatic replies until ${new Date(c.blocked_until).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}` : c.mode === 'ai' ? 'The assistant is handling this chat' : c.paused_until ? 'Your team replied, so the assistant is waiting 3 minutes' : 'Your team is handling this chat')),
+        h('p', { className: 'muted small' }, c.blocked_until > Date.now() ? `No automatic replies until ${new Date(c.blocked_until).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}` : c.mode === 'ai' ? 'The assistant is handling this chat' : c.paused_until ? 'Your team replied, so the assistant is waiting 3 minutes' : 'Your team is handling this chat')),
       h('div', { className: 'row' },
         h('button', { className: 'link danger', onclick: () => dialog(`Delete this chat with ${c.customer_name || 'this customer'}?`,
           h('p', {}, 'Every message in this chat is removed from the portal for good. The chat in Facebook or Instagram stays as it is.'), 'Delete chat', async () => {
@@ -550,6 +554,13 @@ const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 // How the assistant is doing: totals first, then every reply with a green or red tag that opens to show the chat.
 const PERIOD = { day: 'Today', week: 'Last 7 days', month: 'Last 30 days' };
 const ONLY = { all: 'All', complicated: 'Complicated', good: 'Good' };
+async function downloadContacts() {
+  const { name, file } = await api('POST', here(`/contacts/download?offset=${zoneOffset()}`));
+  const url = URL.createObjectURL(new Blob([Uint8Array.from(atob(file), (c) => c.charCodeAt(0))], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+  h('a', { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  notify(`${name} was downloaded.`);
+}
 function dashboardView(account) {
   const box = h('div', { className: 'stack' });
   const picked = new Set();
@@ -616,7 +627,17 @@ function dashboardView(account) {
           known?.counts && h('p', { className: 'muted small' }, `Received and sent: ${countLine(known.counts)}`),
           h('p', { className: 'muted small' }, 'Complicated means a person from your team should handle it.')),
         h('div', { className: 'row' }, dayPicker(named() ? null : state.period, (day) => show({ period: day ?? 'day' })()),
-          Object.entries(ONLY).map(([only, label]) => h('button', { 'aria-pressed': String(state.only === only), onclick: show({ only }) }, label)))), list));
+          Object.entries(ONLY).map(([only, label]) => h('button', { 'aria-pressed': String(state.only === only), onclick: show({ only }) }, label)))), list),
+    h('section', { className: 'panel' },
+      h('div', { className: 'row between' }, h('div', {}, h('h2', {}, 'Names and mobile numbers'), h('p', { className: 'muted small' }, 'Everyone who shared a mobile number in a chat, newest first. Deleting a chat removes its number here too.')),
+        known?.contacts.length > 0 && h('button', { onclick: action(downloadContacts) }, 'Download Excel')),
+      !known ? h('p', { className: 'empty' }, 'Loading…') : !known.contacts.length ? h('p', { className: 'empty' }, 'No numbers yet.')
+        : h('div', { className: 'contacts' }, h('table', {},
+          h('thead', {}, h('tr', {}, ['Name', 'Mobile number', 'Service', 'From', 'Shared', ''].map((title) => h('th', { scope: 'col' }, title)))),
+          h('tbody', {}, known.contacts.map((c) => h('tr', {},
+            h('td', {}, c.name || 'Name not given'), h('td', {}, h('a', { href: `tel:${c.mobile}` }, c.mobile.replace(/^(\+91)(\d{5})/, '$1 $2 '))),
+            h('td', {}, c.service || ''), h('td', {}, logo(c.platform)), h('td', {}, time(c.mobile_at)),
+            h('td', {}, h('button', { onclick: open({ tab: 'inbox', chatId: c.id, inboxDay: null }) }, 'Open chat')))))))));
   };
   const read = action(async () => {
     const wanted = key();
@@ -697,7 +718,7 @@ function commentsPanel(account) {
 }
 
 // The AI key, the pages and the app secrets, opened from the button at the top right.
-function connections(account, { ai, google }) {
+function connections(account, { ai, google, sheet }) {
   const { webhook, owner } = state;
   // Each button closes this list first, so it never shows something old afterwards.
   const then = (go) => () => { box.close(); go(); };
@@ -736,11 +757,35 @@ function connections(account, { ai, google }) {
         }, true)) }, 'Disconnect'))
         : google.ready ? h('button', { type: 'button', onclick: then(action(async () => { location.href = (await api('POST', here('/google/start'))).url; })) }, 'Connect')
           : owner && h('button', { type: 'button', onclick: then(() => addGoogleApp(google)) }, 'Add')),
+      h('li', {}, h('div', {}, h('strong', {}, 'Google Sheet'), h('div', { className: 'muted small' }, sheet.connected
+        ? 'Connected. New names and mobile numbers are added within a few minutes.' : 'Adds new names and mobile numbers to your sheet by itself.'),
+      sheet.problem && h('div', { className: 'warning small' }, sheet.problem)),
+      sheet.connected ? h('button', { type: 'button', className: 'danger', onclick: then(() => dialog('Disconnect the Google Sheet?', h('p', {}, 'New numbers will no longer be added. Rows already in the sheet stay there.'), 'Disconnect', async () => {
+        await api('DELETE', here('/sheet'));
+        await start();
+      }, true)) }, 'Disconnect') : h('button', { type: 'button', onclick: then(connectSheet) }, 'Connect')),
       owner && h('li', {}, h('div', {}, h('strong', {}, 'Facebook and Instagram secret keys'), h('div', { className: 'muted small' }, secrets.length
         ? `Saved: ${secrets.join(' and ')}.` : 'Messages cannot arrive until you add your Meta app secrets.')),
       h('button', { type: 'button', onclick: then(addMetaSecrets) }, secrets.length ? 'Change' : 'Add'))),
     owner && h('details', {}, h('summary', {}, 'Webhook details for your Meta app'),
       h('div', { className: 'stack' }, copy('Callback URL', webhook.callbackUrl), copy('Verify token', webhook.verifyToken)))));
+}
+
+async function connectSheet() {
+  try {
+    const password = await passwordAgain();
+    const { script } = await api('POST', here('/sheet/script'), undefined, password);
+    const url = h('input', { type: 'url', required: true, autocomplete: 'off', placeholder: 'https://script.google.com/macros/s/.../exec' });
+    dialog('Connect a Google Sheet', h('div', { className: 'stack' }, h('ol', { className: 'steps' },
+      h('li', {}, 'Copy this code. ', h('button', { type: 'button', onclick: action(async () => { await navigator.clipboard.writeText(script); notify('Copied.'); }) }, 'Copy code')),
+      h('li', {}, 'In your Google Sheet, open Extensions, then Apps Script. Replace everything there with the code and save.'),
+      h('li', {}, 'Press Deploy, New deployment, and choose Web app. Set "Execute as" to Me and "Who has access" to Anyone. Deploy and allow access.'),
+      h('li', {}, 'Copy the web app address and paste it here.')), field('Web app address', url)), 'Connect', async () => {
+      await api('PUT', here('/sheet'), { url: url.value.trim() }, password);
+      await start();
+      notify('Connected. New names and numbers will be added to your sheet.');
+    });
+  } catch (error) { notify(error.message, true); }
 }
 
 function addGoogleApp({ redirect }) {
