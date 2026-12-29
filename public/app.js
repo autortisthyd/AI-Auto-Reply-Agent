@@ -854,11 +854,11 @@ function addAiKey(account) {
 
 function connect(platform) {
   const token = h('input', { type: 'password', required: true, autocomplete: 'off' });
-  dialog(`Connect ${PLATFORM[platform]}`, field(platform === 'facebook' ? 'Page access token' : 'Instagram access token', token,
+  dialog(`Connect ${PLATFORM[platform]}`, field(platform === 'facebook' ? 'Facebook access token' : 'Instagram access token', token,
     'From your Meta app. The setup guide shows where to find it. It is stored encrypted.'), 'Connect', async () => {
     const result = await api('POST', here('/connections'), { platform, token: token.value });
     await start();
-    notify(`Connected to ${result.name}.`);
+    notify(result.problem ?? `Connected to ${result.name}.`);
   });
 }
 

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 
 const HOST = 'https://graph.facebook.com';
+const DAY = 24 * 60 * 60_000;
 const FIELDS = { facebook: 'messages,message_echoes', instagram: 'messages' };
 const COMMENT_FIELDS = { facebook: 'feed', instagram: 'comments' };
 
@@ -127,7 +128,33 @@ export function createMeta({ version = 'v27.0', fetch = globalThis.fetch, baseUr
     return { id: data.profile_id, name: `Facebook page ${data.profile_id}` };
   }
 
-  async function facebookPage(token, appSecret) {
+  // Meta's Graph API Explorer gives a person's token that ends within hours. It is turned into a page token without an end date.
+  // Returns null when Meta does not say what kind of token this is, or when it is a lasting page token already.
+  async function lastingPage(token, appSecret, currentPage) {
+    let appId;
+    let info;
+    try {
+      appId = (await call('/app', token, { query: { fields: 'id' } })).id;
+      info = (await call('/debug_token', `${appId}|${appSecret}`, { query: { input_token: token } })).data;
+    } catch { return null; }
+    if (info?.type === 'PAGE' && info.expires_at && info.expires_at * 1000 < Date.now() + DAY) {
+      throw new MetaError('This code stops working within a day. In Graph API Explorer, choose "User token" instead of the page, and copy that one.', { status: 400 });
+    }
+    if (info?.type !== 'USER' || !info.user_id) return null;
+    const { access_token: lasting } = await call('/oauth/access_token', `${appId}|${appSecret}`, {
+      query: { grant_type: 'fb_exchange_token', client_id: appId, client_secret: appSecret, fb_exchange_token: token } });
+    const { data: pages = [] } = await call(`/${info.user_id}/accounts`, lasting, { query: { fields: 'id,name,access_token', limit: 100 } });
+    const page = pages.find((p) => p.id === currentPage) ?? (!currentPage && pages.length === 1 ? pages[0] : null);
+    if (!page?.access_token) {
+      throw new MetaError(currentPage && pages.length ? 'This code does not include the Facebook page connected here. Generate it again and tick that page. To connect another page, disconnect this one first.'
+        : pages.length ? 'This code opens more than one Facebook page. Generate it again and tick only one page.' : 'This code does not include a Facebook page. Generate it again and tick your page.', { status: 400 });
+    }
+    return { id: page.id, name: page.name ?? page.id, token: page.access_token };
+  }
+
+  async function facebookPage(token, appSecret, currentPage) {
+    const lasting = appSecret && await lastingPage(token, appSecret, currentPage);
+    if (lasting) return lasting;
     try {
       const page = await call('/me', token, { query: { fields: 'id,name' } });
       if (page.id) return { id: page.id, name: page.name ?? page.id };
@@ -171,8 +198,8 @@ export function createMeta({ version = 'v27.0', fetch = globalThis.fetch, baseUr
 
   return {
     // Checks a token, finds the page it belongs to and subscribes this app to its messages.
-    async connect(platform, token, { appSecret } = {}) {
-      const { id, name } = platform === 'facebook' ? await facebookPage(token, appSecret) : await instagramAccount(token);
+    async connect(platform, given, { appSecret, currentPage } = {}) {
+      const { id, name, token = given } = platform === 'facebook' ? await facebookPage(given, appSecret, currentPage) : await instagramAccount(given);
       await call(`/${id}/subscribed_apps`, token, { method: 'POST', query: { subscribed_fields: FIELDS[platform] } });
       return { platform, externalId: String(id), name, token };
     },

@@ -56,7 +56,7 @@ One Meta app serves every business in the portal. Meta moves its menus around, s
 
 ## 4. Connect a business
 
-- **Facebook:** in the Messenger settings, add the Page and generate its access token. It needs `pages_messaging` and `pages_manage_metadata`.
+- **Facebook:** in Meta's [Graph API Explorer](https://developers.facebook.com/tools/explorer/), choose your app and **User token**, add `pages_show_list`, `pages_messaging` and `pages_manage_metadata`, and choose **Generate access token**. Tick only this business's Page. The portal turns it into a Page token without an end date, which needs the Facebook app secret to be saved first.
 - **Instagram:** use a Business or Creator account. On the **API setup with Unified login** page, add the account as an Instagram Tester, accept the invite in Instagram, then generate its token. In the Instagram app, allow access to messages under the connected tools setting.
 
 For comment replies, the Facebook token also needs `pages_read_engagement`, `pages_read_user_content` and `pages_manage_engagement`, and the Instagram one needs `instagram_manage_comments`. Then switch on **Settings > Comment replies**.

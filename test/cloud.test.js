@@ -171,3 +171,10 @@ test('a running copy keeps working when Netlify changes its storage key', async 
     await renewed.stop();
   }
 });
+
+test('every address the portal answers reaches it on Netlify', async () => {
+  const { readFileSync } = await import('node:fs');
+  const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const served = read('../netlify/functions/portal.js').match(/path: \[(.*)\]/)[1];
+  for (const [, first] of read('../src/server.js').matchAll(/app\.(?:get|post|use)\('\/([\w-]+)/g)) assert.match(served, new RegExp(`'/${first}[/']`), first);
+});

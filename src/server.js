@@ -465,13 +465,17 @@ export function createApp({ store, ai, agent, meta, google, worker, config, read
   account.post('/connections', passwordAgain, async (req, res) => {
     const { platform } = req.body ?? {};
     if (!['facebook', 'instagram'].includes(platform)) fail(400, 'Choose Facebook or Instagram.');
-    const details = await meta.connect(platform, requireText(req.body.token, 'Access token', 2000), { appSecret: (await metaSecrets()).metaAppSecret });
+    const details = await meta.connect(platform, requireText(req.body.token, 'Access token', 2000), {
+      appSecret: (await metaSecrets()).metaAppSecret,
+      currentPage: (await store.getConnection(req.account.id, platform))?.external_id,
+    });
     await store.saveConnection(req.account.id, details);
     // Connecting asks for messages only, so comments are asked for again when they are switched on.
+    let problem = null;
     if (req.account.comments_since !== null) {
-      await meta.watchComments(await store.getConnection(req.account.id, platform)).catch((error) => log.warn(`Comments: ${error.message}`));
+      await meta.watchComments(await store.getConnection(req.account.id, platform)).catch((error) => { problem = `Messages work, but comments do not yet. ${error.message}`; });
     }
-    res.status(201).json({ platform, name: details.name });
+    res.status(201).json({ platform, name: details.name, problem });
   });
   // Replies to comments. Meta is asked first, so the owner sees straight away if a permission is missing.
   account.get('/comments', async (req, res) => res.json(await store.listComments(req.account.id)));

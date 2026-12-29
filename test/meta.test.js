@@ -63,7 +63,7 @@ test('connects a page whose name may not be read', async () => {
   const meta = createMeta({ fetch });
   const result = await meta.connect('facebook', 't', { appSecret: 's' });
   assert.deepEqual([result.externalId, result.name], ['10', 'Facebook page 10']);
-  assert.deepEqual(calls.slice(2), [['GET', '/debug_token', 'Bearer 77|s'], ['POST', '/10/subscribed_apps', 'Bearer t']]);
+  assert.deepEqual(calls.slice(-2), [['GET', '/debug_token', 'Bearer 77|s'], ['POST', '/10/subscribed_apps', 'Bearer t']]);
   owner = { type: 'USER', profile_id: undefined };
   await assert.rejects(meta.connect('facebook', 't', { appSecret: 's' }), /does not belong to a Facebook page/);
   await assert.rejects(meta.connect('facebook', 't'), /missing permission/);
@@ -115,4 +115,34 @@ test('a long list is cut between lines, with nothing lost', () => {
   const pieces = splitMessage('instagram', list);
   assert.ok(pieces.length > 1 && pieces.every((p) => Buffer.byteLength(p) <= 1000 && /^Film \d+:/.test(p) && p.endsWith('warranty')));
   assert.equal(pieces.join('\n'), list);
+});
+
+test('a short-lived personal token becomes a lasting page token', async () => {
+  let info = { type: 'USER', user_id: '5' };
+  let pages = [{ id: '10', name: 'Shop', access_token: 'page-10' }, { id: '20', name: 'Other', access_token: 'page-20' }];
+  const calls = [];
+  const fetch = async (url, { headers }) => {
+    const path = url.pathname.replace('/v27.0', '');
+    calls.push([path, headers.authorization]);
+    if (path === '/app') return respond(200, { id: '77' })();
+    if (path === '/debug_token') return respond(200, { data: info })();
+    if (path === '/oauth/access_token') {
+      assert.deepEqual(['grant_type', 'client_id', 'client_secret', 'fb_exchange_token'].map((k) => url.searchParams.get(k)), ['fb_exchange_token', '77', 's', 'short']);
+      return respond(200, { access_token: 'long' })();
+    }
+    if (path === '/5/accounts') return respond(200, { data: pages })();
+    return respond(200, { id: '10', name: 'Shop', success: true })();
+  };
+  const connect = (currentPage) => createMeta({ fetch }).connect('facebook', 'short', { appSecret: 's', currentPage });
+  assert.deepEqual(await connect('20'), { platform: 'facebook', externalId: '20', name: 'Other', token: 'page-20' });
+  assert.deepEqual(calls.slice(-2), [['/5/accounts', 'Bearer long'], ['/20/subscribed_apps', 'Bearer page-20']]);
+  await assert.rejects(connect(), /more than one Facebook page/);
+  await assert.rejects(connect('30'), /does not include the Facebook page connected here/);
+  pages = pages.slice(0, 1);
+  assert.equal((await connect()).token, 'page-10');
+  // A page token that is about to end would stop the replies within hours.
+  info = { type: 'PAGE', profile_id: '10', expires_at: Math.floor(Date.now() / 1000) + 3600 };
+  await assert.rejects(connect('10'), /stops working within a day/);
+  info = { type: 'PAGE', profile_id: '10', expires_at: 0 };
+  assert.equal((await connect('10')).token, 'short');
 });
